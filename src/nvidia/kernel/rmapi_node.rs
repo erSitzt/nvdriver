@@ -1797,10 +1797,7 @@ pub(crate) unsafe fn stop_channel_context(
         }
         let node = &mut *ptr;
         if let Some(info) = node.classes.channels.channel_info(client, handle) {
-            let _ = node
-                .classes
-                .channels
-                .set_context_bound(client, handle, false);
+            let _ = node.classes.channels.mark_stopped(client, handle);
             if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
                 if eng.active {
                     use nv_rs_core::rmapi::channel::Engine;
