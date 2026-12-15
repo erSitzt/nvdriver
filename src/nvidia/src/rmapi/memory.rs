@@ -417,14 +417,20 @@ fn choose_legacy_z_kind(attr: u32, supports_s8: bool) -> Option<u32> {
     (kind != 0).then_some(kind)
 }
 
-/// Architecture tier for PTE kind selection (`memmgrChooseKindZ_{GM107,GM200,TU102}`).
+/// Architecture tier for PTE kind and page-size selection
+/// (`memmgrChooseKindZ_{GM107,GM200,TU102}` and `memmgrDeterminePageSize`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PteArch {
-    /// Pre-GM200 (Kepler / GM107): pre-Turing Z/S kinds without `NV_MMU_PTE_KIND_S8` (`0x2a`).
+    /// Pre-GM200 (Kepler / GM107): pre-Turing Z/S kinds without `NV_MMU_PTE_KIND_S8` (`0x2a`),
+    /// and MMU v1 without 2 MiB huge pages.
     PreGm200,
-    /// GM200 / Pascal / Volta: pre-Turing Z/S kinds including `NV_MMU_PTE_KIND_S8` (`0x2a`).
-    Gm200ToVolta,
-    /// Turing and newer: unified Turing Z/S and generic-memory PTE kinds.
+    /// GM200 (Maxwell 2): pre-Turing Z/S kinds including `NV_MMU_PTE_KIND_S8` (`0x2a`),
+    /// and MMU v1 without 2 MiB huge pages.
+    Gm200,
+    /// Pascal / Volta: pre-Turing Z/S kinds including `NV_MMU_PTE_KIND_S8` (`0x2a`),
+    /// and MMU v2 with 2 MiB huge pages.
+    PascalToVolta,
+    /// Turing and newer: unified Turing Z/S and generic-memory PTE kinds, with 2 MiB huge pages.
     TuringPlus,
 }
 
@@ -432,8 +438,10 @@ impl PteArch {
     pub const fn from_arch(arch: u32, is_gv100: bool) -> Self {
         if !is_gv100 && arch >= 0x160 {
             Self::TuringPlus
-        } else if is_gv100 || arch >= 0x120 {
-            Self::Gm200ToVolta
+        } else if is_gv100 || arch >= 0x130 || arch == 0 {
+            Self::PascalToVolta
+        } else if arch >= 0x120 {
+            Self::Gm200
         } else {
             Self::PreGm200
         }
@@ -443,7 +451,7 @@ impl PteArch {
         if turing_plus {
             Self::TuringPlus
         } else {
-            Self::Gm200ToVolta
+            Self::PascalToVolta
         }
     }
 
@@ -452,7 +460,11 @@ impl PteArch {
     }
 
     pub const fn supports_s8_kind(self) -> bool {
-        matches!(self, Self::Gm200ToVolta)
+        matches!(self, Self::Gm200 | Self::PascalToVolta)
+    }
+
+    pub const fn supports_huge_2m(self) -> bool {
+        matches!(self, Self::PascalToVolta | Self::TuringPlus)
     }
 }
 
@@ -484,8 +496,12 @@ fn resources_for_arch(
         Space::Framebuffer if matches!(params.location(), 1 | 3) => params.set_location(0),
         _ => {}
     }
+    let eff_geom = PageGeometry {
+        huge_page: geom.huge_page && arch.supports_huge_2m(),
+        ..geom
+    };
     let page = page_size_for(
-        geom,
+        eff_geom,
         space,
         params.size,
         params.format,
@@ -1459,7 +1475,7 @@ pub fn video(
         None,
         Some(used),
         None,
-        PteArch::Gm200ToVolta,
+        PteArch::PascalToVolta,
         PageGeometry::V2_DEFAULT,
     );
     if result.is_ok() {
@@ -1552,8 +1568,12 @@ fn video_request<A: RmAlloc>(
     // first; NONCONTIGUOUS(1) goes directly to discontiguous allocation.
     let req_physicality = params.physicality();
     let (mut attr, mut attr2) = (params.attr, params.attr2);
+    let eff_geom = PageGeometry {
+        huge_page: geom.huge_page && arch.supports_huge_2m(),
+        ..geom
+    };
     let page = page_size_for(
-        geom,
+        eff_geom,
         Space::Framebuffer,
         params.size,
         params.format,
@@ -1940,7 +1960,7 @@ pub fn virtual_memory(
         None,
         Some(used),
         None,
-        PteArch::Gm200ToVolta,
+        PteArch::PascalToVolta,
         PageGeometry::V2_DEFAULT,
     );
     if result.is_ok() {
@@ -8255,8 +8275,8 @@ mod tests {
             let res = resources_for_arch(
                 &mut p,
                 Space::Framebuffer,
-                PteArch::Gm200ToVolta,
-                PageGeometry::V2_DEFAULT,
+                PteArch::Gm200,
+                PageGeometry::MAXWELL_64K,
                 false,
             );
             assert!(
@@ -8312,6 +8332,67 @@ mod tests {
         )
         .is_ok());
         assert_eq!(z24s8_gm107.format, 0x46);
+    }
+
+    #[test]
+    fn maxwell_default_vram_page_size_does_not_promote_to_2m() {
+        // Maxwell (MMU v1, arch 0x110/0x120) has no 2 MiB huge pages: a large
+        // default-page-size framebuffer allocation (e.g. CUDA's 0x0528_0000-byte context
+        // slab with 128 KiB alignment) must stay at 64 KiB big pages without rounding size
+        // up to 2 MiB (which would overflow the caller's reserved VA window).
+        let base_params = Params {
+            owner: 1,
+            kind: 0,
+            flags: FLAG_ALIGNMENT_HINT,
+            attr: 0, // PAGE_SIZE_DEFAULT, LOCATION_VIDMEM
+            format: 0,
+            attr2: 0,
+            compression: 0,
+            zcull: 0,
+            range_lo: 0,
+            range_hi: 0,
+            size: 0x0528_0000,
+            alignment: 0x2_0000,
+            offset: 0,
+            limit: 0,
+            address: 0,
+            space: 0,
+            internal: 0,
+        };
+        for arch_id in [0x110u32, 0x120] {
+            let pte_arch = PteArch::from_arch(arch_id, false);
+            assert!(!pte_arch.supports_huge_2m(), "arch {arch_id:#x}");
+            let mut p = base_params;
+            let (page, align) =
+                resources_for_arch(&mut p, Space::Framebuffer, pte_arch, false).unwrap();
+            assert_eq!(page, PAGE_64K, "arch {arch_id:#x}");
+            assert_eq!(align, 0x2_0000, "arch {arch_id:#x}");
+            assert_eq!(p.size, 0x0528_0000, "arch {arch_id:#x}");
+            assert_eq!((p.attr >> 23) & 3, 2, "arch {arch_id:#x}");
+
+            // Explicit PAGE_SIZE_HUGE (3) is unsupported on MMU v1.
+            let mut huge = Params {
+                attr: 3 << 23,
+                ..base_params
+            };
+            assert_eq!(
+                resources_for_arch(&mut huge, Space::Framebuffer, pte_arch, false),
+                Err(status::INVALID_STATE),
+                "arch {arch_id:#x}"
+            );
+        }
+        // Pascal / Volta (MMU v2) still promote default-page-size >= 2 MiB VRAM allocs to 2 MiB.
+        for (arch_id, is_gv100) in [(0x130u32, false), (0x140, true)] {
+            let pte_arch = PteArch::from_arch(arch_id, is_gv100);
+            assert!(pte_arch.supports_huge_2m(), "arch {arch_id:#x}");
+            let mut p = base_params;
+            let (page, align) =
+                resources_for_arch(&mut p, Space::Framebuffer, pte_arch, false).unwrap();
+            assert_eq!(page, PAGE_2M, "arch {arch_id:#x}");
+            assert_eq!(align, PAGE_2M, "arch {arch_id:#x}");
+            assert_eq!(p.size, 0x0540_0000, "arch {arch_id:#x}");
+            assert_eq!((p.attr >> 23) & 3, 3, "arch {arch_id:#x}");
+        }
     }
 
     #[test]

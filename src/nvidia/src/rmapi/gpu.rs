@@ -6687,7 +6687,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         let pte_arch = if turing_plus {
             memory::PteArch::TuringPlus
         } else {
-            memory::PteArch::Gm200ToVolta
+            memory::PteArch::PascalToVolta
         };
         self.alloc_scrubbed_video_for_pte_arch(engine, gpu, reply, region, pte_arch)
     }
@@ -10723,7 +10723,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             ),
             _ => (
                 None,
-                memory::PteArch::PreGm200,
+                memory::PteArch::PascalToVolta,
                 memory::PageGeometry::V2_DEFAULT,
             ),
         };
@@ -10843,7 +10843,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INSUFFICIENT_RESOURCES;
         }
         let (pte_arch, geom) = self.gpus.facts_mut(device.gpu_id).map_or(
-            (memory::PteArch::PreGm200, memory::PageGeometry::V2_DEFAULT),
+            (
+                memory::PteArch::PascalToVolta,
+                memory::PageGeometry::V2_DEFAULT,
+            ),
             |f| {
                 (
                     memory::PteArch::from_arch(f.arch()[0], f.is_gv100()),
@@ -11064,7 +11067,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let (pte_arch, geom) = self.gpus.facts_mut(device.gpu_id).map_or(
-            (memory::PteArch::PreGm200, memory::PageGeometry::V2_DEFAULT),
+            (
+                memory::PteArch::PascalToVolta,
+                memory::PageGeometry::V2_DEFAULT,
+            ),
             |f| {
                 (
                     memory::PteArch::from_arch(f.arch()[0], f.is_gv100()),
