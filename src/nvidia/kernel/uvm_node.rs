@@ -4491,6 +4491,16 @@ fn alloc_tree(
 ) -> Result<nv_rs_core::uvm::va_space::CreatedGpuVaSpace, NvStatus> {
     let client = (token >> 32) as u32;
     let handle = token as u32;
+    // On GM20x (64 KiB per-VAS MMU v1 mode), reject an externally owned RM VA space
+    // that explicitly requested 128 KiB big pages before allocating or publishing a root
+    // so UVM and channel instance-block geometry never disagree.
+    if v1_tables(gpu_id) && !v1_big_128k_tables(gpu_id) {
+        if let Some(big_page) = unsafe { rmapi_node::uvm_rm_space_big_page(client, handle) } {
+            if big_page != 64 * 1024 {
+                return Err(status::NOT_SUPPORTED);
+            }
+        }
+    }
     let rm_space_id = unsafe { rmapi_node::uvm_rm_space_id(client, handle) };
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     if let Some(tree) = trees.iter_mut().find(|t| t.active && t.token == token) {
