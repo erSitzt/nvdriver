@@ -1823,6 +1823,9 @@ typedef uint64_t u64;
 #ifndef DRM_MODE_FLAG_INTERLACE
 #define DRM_MODE_FLAG_INTERLACE (1U << 4)
 #endif
+#ifndef DRM_MODE_FLAG_DBLSCAN
+#define DRM_MODE_FLAG_DBLSCAN (1U << 5)
+#endif
 
 struct drm_device { int dummy; };
 struct drm_format_info { u32 format; };
@@ -2079,6 +2082,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #ifndef DRM_MODE_FLAG_INTERLACE
 #define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
+#ifndef DRM_MODE_FLAG_DBLSCAN
+#define DRM_MODE_FLAG_DBLSCAN (1U << 5)
 #endif
 
 #define __iomem
@@ -2790,6 +2796,9 @@ typedef uint64_t u64;
 #ifndef DRM_MODE_FLAG_INTERLACE
 #define DRM_MODE_FLAG_INTERLACE (1U << 4)
 #endif
+#ifndef DRM_MODE_FLAG_DBLSCAN
+#define DRM_MODE_FLAG_DBLSCAN (1U << 5)
+#endif
 typedef int64_t s64;
 
 #define __iomem
@@ -3210,6 +3219,9 @@ typedef uint64_t u64;
 #ifndef DRM_MODE_FLAG_INTERLACE
 #define DRM_MODE_FLAG_INTERLACE (1U << 4)
 #endif
+#ifndef DRM_MODE_FLAG_DBLSCAN
+#define DRM_MODE_FLAG_DBLSCAN (1U << 5)
+#endif
 
 #define U32_MAX 0xffffffffU
 #define BIT(n) (1U << (n))
@@ -3538,6 +3550,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #ifndef DRM_MODE_FLAG_INTERLACE
 #define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
+#ifndef DRM_MODE_FLAG_DBLSCAN
+#define DRM_MODE_FLAG_DBLSCAN (1U << 5)
 #endif
 typedef int64_t s64;
 
@@ -4272,6 +4287,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #ifndef DRM_MODE_FLAG_INTERLACE
 #define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
+#ifndef DRM_MODE_FLAG_DBLSCAN
+#define DRM_MODE_FLAG_DBLSCAN (1U << 5)
 #endif
 typedef int32_t s32;
 
@@ -5062,6 +5080,9 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #ifndef DRM_MODE_FLAG_INTERLACE
 #define DRM_MODE_FLAG_INTERLACE (1U << 4)
+#endif
+#ifndef DRM_MODE_FLAG_DBLSCAN
+#define DRM_MODE_FLAG_DBLSCAN (1U << 5)
 #endif
 
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
