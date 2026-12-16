@@ -1224,6 +1224,21 @@ impl SysmemPageTree {
         cached: bool,
         mut cpu_to_dma: impl FnMut(u32, *mut c_void) -> u64,
     ) -> NvStatus {
+        if self.v1 {
+            for index in 0..pool.pages.len() {
+                let cpu = pool.pages.as_slice()[index];
+                let va = base + index as u64 * PAGE_4K;
+                let dma = cpu_to_dma(self.gpu_id, cpu);
+                if dma == 0 {
+                    return status::NO_MEMORY;
+                }
+                if !self.map_page_4k_in(va, dma, protection, cached, SplitTlb::Locked) {
+                    return status::NO_MEMORY;
+                }
+                self.reference_semaphore_pool(mapping_slot, pool_idx, pool);
+            }
+            return status::OK;
+        }
         // pitch, also from Turing on (stock divergence SD-52)
         let tpl = self.sysmem_pte_template(protection, cached, mmu_v2::PTE_KIND_PITCH);
         let tree_v3 = self.v3;
@@ -2296,8 +2311,7 @@ impl SysmemPageTree {
             let Some(pt) = self.find_or_alloc_child(0, pde_idx, 1) else {
                 return false;
             };
-            self.write64(pt, u32::from(pte_idx) * 8, pte);
-            return true;
+            return self.write64(pt, u32::from(pte_idx) * 8, pte);
         }
         let Some((p0, i0)) = self.pde0_alloc(va) else {
             return false;
