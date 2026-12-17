@@ -2482,6 +2482,97 @@ fn poll_legacy_ina3221(
     }
 }
 
+/// Decoded GM107 GR netlist (`0x1147e08`, `_nv032796rm`) held in heap storage so
+/// `boot_maxwell_pascal_pre_gsp_inner` keeps its stack frame small.
+struct Gm107NetlistStorage {
+    storage: nvdec_bringup::Storage,
+    bytes: usize,
+}
+
+impl Gm107NetlistStorage {
+    fn bytes(&self) -> &[u8] {
+        // Exclusively owned storage populated with `self.bytes` unpacked bytes.
+        unsafe {
+            core::slice::from_raw_parts(self.storage.pointer.cast::<u8>().as_ptr(), self.bytes)
+        }
+    }
+}
+
+/// Decodes GM107's GR netlist (`0x1147e08`) from `gm20x.fw` in sleepable context before BAR0
+/// is locked. Returns `None` if `gm20x.fw` is absent or predates `0x1147e08`, keeping older
+/// firmware packs non-breaking.
+#[inline(never)]
+fn prepare_gm107_netlist(
+    firmware: &Result<LoadedPack, firmware_pack::Error>,
+) -> Option<Gm107NetlistStorage> {
+    use nv_rs_core::gpu::{firmware_unpack, legacy_hal::pre_gsp_boot};
+
+    let pack = firmware.as_ref().ok()?.pack().ok()?;
+    let record = pack.descriptor(pre_gsp_boot::GM107_GR_NETLIST_DESCRIPTOR)?;
+    let bytes = record.header.decoded_size as usize;
+    if bytes == 0 || bytes > pre_gsp_boot::GM107_GR_NETLIST_MAX_BYTES {
+        return None;
+    }
+    let storage = nvdec_bringup::Storage::zeroed(pre_gsp_boot::GM107_GR_NETLIST_MAX_BYTES)?;
+    let workspace =
+        nvdec_bringup::Storage::zeroed(core::mem::size_of::<firmware_unpack::Workspace>())
+            .filter(|w| w.aligned_for::<firmware_unpack::Workspace>())?;
+    let (output, work) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(), bytes),
+            &mut *workspace
+                .pointer
+                .cast::<firmware_unpack::Workspace>()
+                .as_ptr(),
+        )
+    };
+    firmware_unpack::unpack(
+        record.header,
+        record.stored,
+        output,
+        work,
+        firmware_unpack::Limits {
+            max_output: bytes,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .ok()?;
+    pre_gsp_boot::extract_gm107_fecs_images(output).ok()?;
+    drop(workspace);
+    Some(Gm107NetlistStorage { storage, bytes })
+}
+
+#[inline(never)]
+fn boot_gm107_netlist_fecs(
+    guard: &mut LockedGpuRegisters,
+    netlist: &Gm107NetlistStorage,
+) -> Result<u64, i32> {
+    use nv_rs_core::gpu::legacy_hal::{
+        chip::ChipId,
+        pre_gsp_boot::{self, Gm107FecsError},
+    };
+
+    let images = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()).map_err(|_| -22)?;
+    let sizes = pre_gsp_boot::boot_gm107_fecs_gpccs(
+        ChipId::Gm107,
+        &images,
+        &mut McRegisters(guard),
+        &mut |us| unsafe { nv_rs_os_busy_us(us) },
+    )
+    .map_err(|err| match err {
+        Gm107FecsError::ScrubTimeout
+        | Gm107FecsError::ReadyTimeout
+        | Gm107FecsError::QueryTimeout => -110,
+        Gm107FecsError::Register(st) => status_errno(st),
+        Gm107FecsError::BusLost | Gm107FecsError::VerifyMismatch => -5,
+        Gm107FecsError::UnsupportedChip
+        | Gm107FecsError::NetlistInvalid
+        | Gm107FecsError::InvalidSize => -22,
+    })?;
+    Ok(u64::from(sizes.main_ctx))
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2531,6 +2622,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
     }
+    let gm107_netlist = if runtime && profile.id == ChipId::Gm107 {
+        prepare_gm107_netlist(&legacy_fw)
+    } else {
+        None
+    };
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
@@ -2751,24 +2847,33 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
 
-        // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        let fecs_ops =
-            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-        let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-        let main_ctx_size = if fecs_size >= 0x1000
-            && fecs_size != u32::MAX
-            && (fecs_size & 0xffff_0000) != 0xbadf_0000
-        {
-            // Existing pre-GSP bring-up pushes FECS method 0x04 (`halt_pipeline`, not
-            // `FECS_METHOD_WFI_GOLDEN_SAVE` 0x09) with data 0 when FECS returned a valid size.
-            // Keep the wire sequence unchanged until stock 580 evidence settles whether 0x04
-            // should be dropped (#1918); full golden-save bring-up is tracked separately.
-            let halt_ops =
-                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0);
-            let _ = exec_legacy_mmio_ops(&mut guard, &halt_ops);
-            u64::from(fecs_size)
+        // 4. GM107 non-secure FECS/GPCCS netlist boot (`0x1147e08` in `gm20x.fw`, `_nv032796rm`)
+        //    or FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
+        let main_ctx_size = if let Some(netlist) = gm107_netlist.as_ref() {
+            boot_gm107_netlist_fecs(&mut guard, netlist)?
         } else {
-            0x18_0000
+            let fecs_ops = pre_gsp_boot::fecs_method_push_mmio(
+                pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
+                0,
+            );
+            let fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
+            if fecs_size >= 0x1000
+                && fecs_size != u32::MAX
+                && (fecs_size & 0xffff_0000) != 0xbadf_0000
+            {
+                // Existing pre-GSP bring-up pushes FECS method 0x04 (`halt_pipeline`, not
+                // `FECS_METHOD_WFI_GOLDEN_SAVE` 0x09) with data 0 when FECS returned a valid size.
+                // Keep the wire sequence unchanged until stock 580 evidence settles whether 0x04
+                // should be dropped (#1918); full golden-save bring-up is tracked separately.
+                let halt_ops = pre_gsp_boot::fecs_method_push_mmio(
+                    pre_gsp_boot::FECS_METHOD_HALT_PIPELINE,
+                    0,
+                );
+                let _ = exec_legacy_mmio_ops(&mut guard, &halt_ops);
+                u64::from(fecs_size)
+            } else {
+                0x18_0000
+            }
         };
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
