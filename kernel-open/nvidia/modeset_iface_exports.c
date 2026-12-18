@@ -72,6 +72,10 @@ extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out);
 extern int nv_rs_modeset_import_rm_file(u32 h_client, void *filp, u32 h_parent,
                                         u32 *h_object);
+extern int nv_rs_modeset_dup_user_semsurf(u32 dst_client, u32 dst_parent,
+                                          u32 dst_handle, u32 src_client,
+                                          u32 src_object, u8 *out_is_64bit,
+                                          u64 *out_slot_count);
 extern int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_memory,
                                                     struct page ***out_pages,
                                                     u32 *out_page_count,
@@ -1103,6 +1107,7 @@ EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
 EXPORT_SYMBOL(nv_rs_modeset_import_rm_file);
+EXPORT_SYMBOL(nv_rs_modeset_dup_user_semsurf);
 EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages_v2);
 EXPORT_SYMBOL(nv_rs_modeset_read_semsurf);
 EXPORT_SYMBOL(nv_rs_modeset_dma_alloc);
