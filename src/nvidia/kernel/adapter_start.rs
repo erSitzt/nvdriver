@@ -2491,7 +2491,8 @@ struct Gm107NetlistStorage {
 
 impl Gm107NetlistStorage {
     fn bytes(&self) -> &[u8] {
-        // Exclusively owned storage populated with `self.bytes` unpacked bytes.
+        // SAFETY: `self.storage` is exclusively owned, valid for `GM107_GR_NETLIST_MAX_BYTES`,
+        // and `self.bytes <= GM107_GR_NETLIST_MAX_BYTES` bytes were initialized by `unpack`.
         unsafe {
             core::slice::from_raw_parts(self.storage.pointer.cast::<u8>().as_ptr(), self.bytes)
         }
@@ -2517,6 +2518,8 @@ fn prepare_gm107_netlist(
     let workspace =
         nvdec_bringup::Storage::zeroed(core::mem::size_of::<firmware_unpack::Workspace>())
             .filter(|w| w.aligned_for::<firmware_unpack::Workspace>())?;
+    // SAFETY: `storage` and `workspace` are freshly zeroed, exclusively owned, and aligned
+    // (`bytes <= GM107_GR_NETLIST_MAX_BYTES`; `workspace` checked via `aligned_for`).
     let (output, work) = unsafe {
         (
             core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(), bytes),
@@ -2558,7 +2561,10 @@ fn boot_gm107_netlist_fecs(
         ChipId::Gm107,
         &images,
         &mut McRegisters(guard),
-        &mut |us| unsafe { nv_rs_os_busy_us(us) },
+        &mut |us| {
+            // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
+            unsafe { nv_rs_os_busy_us(us) }
+        },
     )
     .map_err(|err| match err {
         Gm107FecsError::ScrubTimeout

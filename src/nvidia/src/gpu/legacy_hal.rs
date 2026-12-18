@@ -1810,6 +1810,12 @@ pub mod pre_gsp_boot {
     pub const FALCON_CPUCTL_ALIAS_EN: u32 = 1 << 6;
     /// `NV_PFALCON_FALCON_DMACTL` IMEM/DMEM scrub status bits (`bits 2:1`).
     pub const FALCON_DMACTL_SCRUBBING: u32 = 0x6;
+    /// `NV_PFALCON_FALCON_IRQMCLR` (`gm107/dev_falcon_v4.h`, `gr_level::falcon_unload`).
+    pub const FALCON_IRQMCLR: u32 = 0x14;
+    /// `NV_PFALCON_FALCON_ITFEN` (`gm107/dev_falcon_v4.h`, `gr_level::falcon_unload`):
+    /// bits `1:0` (`CTXEN`/`MTHDEN`).
+    pub const FALCON_ITFEN: u32 = 0x48;
+    pub const FALCON_ITFEN_MASK: u32 = 0x3;
     /// FECS watchdog method and timeout value (`gr_fecs_start.rs`).
     pub const FECS_METHOD_WATCHDOG: u32 = 0x21;
     pub const FECS_WATCHDOG_TIMEOUT: u32 = 0x7fff_ffff;
@@ -1817,6 +1823,9 @@ pub mod pre_gsp_boot {
     /// Maximum poll duration (2 s) and step (10 us) for GM107 scrub, ready, and query waits.
     pub const GM107_FECS_POLL_TIMEOUT_US: u32 = 2_000_000;
     pub const GM107_FECS_POLL_STEP_US: u32 = 10;
+    /// Bounded scrub wait (10 ms) during best-effort error cleanup so failure recovery never
+    /// doubles a 2 s busy-wait.
+    pub const GM107_FECS_CLEANUP_SCRUB_TIMEOUT_US: u32 = 10_000;
     /// Number of leading 32-bit words read back per Falcon section to verify upload integrity.
     pub const GM107_FALCON_VERIFY_WORDS: usize = 16;
 
@@ -2014,10 +2023,115 @@ pub mod pre_gsp_boot {
         }
     }
 
+    /// Best-effort Falcon interface disable and interrupt mask matching stock `_nv027643rm` /
+    /// `_nv029887rm` (`gr_level::falcon_unload`). Aborts without writing if BAR0 is unreadable.
+    fn quiesce_gm107_falcon(
+        io: &mut impl crate::gpu::registers::RegisterIo,
+        delay_us: &mut impl FnMut(u32),
+        base: u32,
+    ) {
+        let Ok(itfen) = io.read32(base + FALCON_ITFEN) else {
+            return;
+        };
+        if !bar0_valid(itfen) {
+            return;
+        }
+        if itfen & FALCON_ITFEN_MASK != 0 {
+            let _ = io.write32(base + FALCON_ITFEN, itfen & !FALCON_ITFEN_MASK);
+        }
+        delay_us(1);
+        let _ = io.write32(base + FALCON_IRQMCLR, 0xffff_ffff);
+    }
+
+    /// Best-effort cleanup after any failure once PGRAPH reset or Falcon bring-up has started:
+    /// quiesces FECS/GPCCS interfaces and interrupts (stock `_nv027643rm`/`_nv029887rm`),
+    /// ensures PGRAPH is reset (stopping any started Falcon) and left enabled in `NV_PMC_ENABLE`
+    /// with scrubbed IMEM/DMEM and a zeroed ctxsw mailbox 0 — the quiescent state expected by
+    /// the legacy step-4 fallback path.
+    fn cleanup_gm107_gr_after_error(
+        io: &mut impl crate::gpu::registers::RegisterIo,
+        delay_us: &mut impl FnMut(u32),
+        quiesce_falcons: bool,
+        pulse_reset: bool,
+    ) {
+        let Ok(pmc) = io.read32(NV_PMC_ENABLE) else {
+            return;
+        };
+        if !bar0_valid(pmc) {
+            return;
+        }
+        let was_enabled = pmc & NV_PMC_ENABLE_PGRAPH != 0;
+        if quiesce_falcons && was_enabled {
+            quiesce_gm107_falcon(io, delay_us, FECS_FALCON_BASE);
+            quiesce_gm107_falcon(io, delay_us, GPCCS_FALCON_BASE);
+        }
+        let need_scrub = if !was_enabled {
+            if io
+                .write32(NV_PMC_ENABLE, pmc | NV_PMC_ENABLE_PGRAPH)
+                .is_err()
+            {
+                return;
+            }
+            true
+        } else if pulse_reset {
+            if io
+                .write32(NV_PMC_ENABLE, pmc & !NV_PMC_ENABLE_PGRAPH)
+                .is_err()
+            {
+                return;
+            }
+            let Ok(off) = io.read32(NV_PMC_ENABLE) else {
+                return;
+            };
+            if !bar0_valid(off) {
+                return;
+            }
+            if io
+                .write32(NV_PMC_ENABLE, off | NV_PMC_ENABLE_PGRAPH)
+                .is_err()
+            {
+                return;
+            }
+            true
+        } else {
+            false
+        };
+        let Ok(on) = io.read32(NV_PMC_ENABLE) else {
+            return;
+        };
+        if !bar0_valid(on) || (on & NV_PMC_ENABLE_PGRAPH == 0) {
+            return;
+        }
+        if need_scrub {
+            let mut waited = 0u32;
+            loop {
+                match (
+                    io.read32(FECS_FALCON_BASE + FALCON_DMACTL),
+                    io.read32(GPCCS_FALCON_BASE + FALCON_DMACTL),
+                ) {
+                    (Ok(f), Ok(g)) if bar0_valid(f) && bar0_valid(g) => {
+                        if (f | g) & FALCON_DMACTL_SCRUBBING == 0 {
+                            break;
+                        }
+                    }
+                    _ => return,
+                }
+                if waited >= GM107_FECS_CLEANUP_SCRUB_TIMEOUT_US {
+                    break;
+                }
+                delay_us(GM107_FECS_POLL_STEP_US);
+                waited = waited.saturating_add(GM107_FECS_POLL_STEP_US);
+            }
+        }
+        let _ = io.write32(NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX0, 0);
+    }
+
     /// Resets PGRAPH via `NV_PMC_ENABLE` bit 12 and waits for FECS and GPCCS IMEM/DMEM
     /// scrubbing (`FALCON_DMACTL` bits 2:1) to complete (MIT nouveau `gf100_gr_reset`).
     /// Separated from [`load_and_start_gm107_fecs_gpccs`] so later GM107 GR non-context init
     /// can run between reset and falcon start without duplicating falcon loading.
+    /// On failure after clearing PGRAPH, attempts best-effort recovery so PGRAPH is not left
+    /// disabled.
     pub fn reset_gm107_gr_and_wait_scrub(
         chip: ChipId,
         io: &mut impl crate::gpu::registers::RegisterIo,
@@ -2032,36 +2146,44 @@ pub mod pre_gsp_boot {
         }
         io.write32(NV_PMC_ENABLE, pmc & !NV_PMC_ENABLE_PGRAPH)
             .map_err(Gm107FecsError::Register)?;
-        let off = io.read32(NV_PMC_ENABLE).map_err(Gm107FecsError::Register)?;
-        if !bar0_valid(off) {
-            return Err(Gm107FecsError::BusLost);
-        }
-        io.write32(NV_PMC_ENABLE, off | NV_PMC_ENABLE_PGRAPH)
-            .map_err(Gm107FecsError::Register)?;
-        let on = io.read32(NV_PMC_ENABLE).map_err(Gm107FecsError::Register)?;
-        if !bar0_valid(on) {
-            return Err(Gm107FecsError::BusLost);
-        }
-        let mut waited = 0u32;
-        loop {
-            let fecs = io
-                .read32(FECS_FALCON_BASE + FALCON_DMACTL)
-                .map_err(Gm107FecsError::Register)?;
-            let gpccs = io
-                .read32(GPCCS_FALCON_BASE + FALCON_DMACTL)
-                .map_err(Gm107FecsError::Register)?;
-            if !bar0_valid(fecs) || !bar0_valid(gpccs) {
+        let res = (|| -> Result<(), Gm107FecsError> {
+            let off = io.read32(NV_PMC_ENABLE).map_err(Gm107FecsError::Register)?;
+            if !bar0_valid(off) {
                 return Err(Gm107FecsError::BusLost);
             }
-            if (fecs | gpccs) & FALCON_DMACTL_SCRUBBING == 0 {
-                return Ok(());
+            io.write32(NV_PMC_ENABLE, off | NV_PMC_ENABLE_PGRAPH)
+                .map_err(Gm107FecsError::Register)?;
+            let on = io.read32(NV_PMC_ENABLE).map_err(Gm107FecsError::Register)?;
+            if !bar0_valid(on) {
+                return Err(Gm107FecsError::BusLost);
             }
-            if waited >= GM107_FECS_POLL_TIMEOUT_US {
-                return Err(Gm107FecsError::ScrubTimeout);
+            let mut waited = 0u32;
+            loop {
+                let fecs = io
+                    .read32(FECS_FALCON_BASE + FALCON_DMACTL)
+                    .map_err(Gm107FecsError::Register)?;
+                let gpccs = io
+                    .read32(GPCCS_FALCON_BASE + FALCON_DMACTL)
+                    .map_err(Gm107FecsError::Register)?;
+                if !bar0_valid(fecs) || !bar0_valid(gpccs) {
+                    return Err(Gm107FecsError::BusLost);
+                }
+                if (fecs | gpccs) & FALCON_DMACTL_SCRUBBING == 0 {
+                    return Ok(());
+                }
+                if waited >= GM107_FECS_POLL_TIMEOUT_US {
+                    return Err(Gm107FecsError::ScrubTimeout);
+                }
+                delay_us(GM107_FECS_POLL_STEP_US);
+                waited = waited.saturating_add(GM107_FECS_POLL_STEP_US);
             }
-            delay_us(GM107_FECS_POLL_STEP_US);
-            waited = waited.saturating_add(GM107_FECS_POLL_STEP_US);
+        })();
+        if let Err(err) = res {
+            let quiesce = matches!(err, Gm107FecsError::ScrubTimeout);
+            cleanup_gm107_gr_after_error(io, delay_us, quiesce, false);
+            return Err(err);
         }
+        Ok(())
     }
 
     /// Loads GM107 FECS and GPCCS DMEM/IMEM non-securely (GM107 has no ACR per `_nv016915rm`),
@@ -2085,86 +2207,94 @@ pub mod pre_gsp_boot {
             return Err(Gm107FecsError::NetlistInvalid);
         }
 
-        load_falcon_dmem(io, FECS_FALCON_BASE, images.fecs_dmem)?;
-        load_falcon_imem(io, FECS_FALCON_BASE, images.fecs_imem)?;
-        load_falcon_dmem(io, GPCCS_FALCON_BASE, images.gpccs_dmem)?;
-        load_falcon_imem(io, GPCCS_FALCON_BASE, images.gpccs_imem)?;
+        let res = (|| -> Result<Gm107FecsSizes, Gm107FecsError> {
+            load_falcon_dmem(io, FECS_FALCON_BASE, images.fecs_dmem)?;
+            load_falcon_imem(io, FECS_FALCON_BASE, images.fecs_imem)?;
+            load_falcon_dmem(io, GPCCS_FALCON_BASE, images.gpccs_dmem)?;
+            load_falcon_imem(io, GPCCS_FALCON_BASE, images.gpccs_imem)?;
 
-        verify_falcon_prefix(
-            io,
-            FECS_FALCON_BASE,
-            FALCON_DMEMC_BASE,
-            FALCON_DMEMD_BASE,
-            images.fecs_dmem,
-        )?;
-        verify_falcon_prefix(
-            io,
-            FECS_FALCON_BASE,
-            FALCON_IMEMC_BASE,
-            FALCON_IMEMD_BASE,
-            images.fecs_imem,
-        )?;
-        verify_falcon_prefix(
-            io,
-            GPCCS_FALCON_BASE,
-            FALCON_DMEMC_BASE,
-            FALCON_DMEMD_BASE,
-            images.gpccs_dmem,
-        )?;
-        verify_falcon_prefix(
-            io,
-            GPCCS_FALCON_BASE,
-            FALCON_IMEMC_BASE,
-            FALCON_IMEMD_BASE,
-            images.gpccs_imem,
-        )?;
+            verify_falcon_prefix(
+                io,
+                FECS_FALCON_BASE,
+                FALCON_DMEMC_BASE,
+                FALCON_DMEMD_BASE,
+                images.fecs_dmem,
+            )?;
+            verify_falcon_prefix(
+                io,
+                FECS_FALCON_BASE,
+                FALCON_IMEMC_BASE,
+                FALCON_IMEMD_BASE,
+                images.fecs_imem,
+            )?;
+            verify_falcon_prefix(
+                io,
+                GPCCS_FALCON_BASE,
+                FALCON_DMEMC_BASE,
+                FALCON_DMEMD_BASE,
+                images.gpccs_dmem,
+            )?;
+            verify_falcon_prefix(
+                io,
+                GPCCS_FALCON_BASE,
+                FALCON_IMEMC_BASE,
+                FALCON_IMEMD_BASE,
+                images.gpccs_imem,
+            )?;
 
-        io.write32(NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX0, 0)
-            .map_err(Gm107FecsError::Register)?;
-        io.write32(GPCCS_FALCON_BASE + FALCON_DMACTL, 0)
-            .map_err(Gm107FecsError::Register)?;
-        io.write32(FECS_FALCON_BASE + FALCON_DMACTL, 0)
-            .map_err(Gm107FecsError::Register)?;
-
-        start_falcon(io, GPCCS_FALCON_BASE)?;
-        start_falcon(io, FECS_FALCON_BASE)?;
-
-        let mut waited = 0u32;
-        loop {
-            let mb0 = io
-                .read32(NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX0)
+            io.write32(NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX0, 0)
                 .map_err(Gm107FecsError::Register)?;
-            if !bar0_valid(mb0) {
-                return Err(Gm107FecsError::BusLost);
-            }
-            if mb0 & 1 != 0 {
-                break;
-            }
-            if waited >= GM107_FECS_POLL_TIMEOUT_US {
-                return Err(Gm107FecsError::ReadyTimeout);
-            }
-            delay_us(GM107_FECS_POLL_STEP_US);
-            waited = waited.saturating_add(GM107_FECS_POLL_STEP_US);
-        }
+            io.write32(GPCCS_FALCON_BASE + FALCON_DMACTL, 0)
+                .map_err(Gm107FecsError::Register)?;
+            io.write32(FECS_FALCON_BASE + FALCON_DMACTL, 0)
+                .map_err(Gm107FecsError::Register)?;
 
-        io.write32(NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX0, 0)
-            .map_err(Gm107FecsError::Register)?;
-        io.write32(NV_PGRAPH_PRI_FECS_METHOD_DATA, FECS_WATCHDOG_TIMEOUT)
-            .map_err(Gm107FecsError::Register)?;
-        io.write32(NV_PGRAPH_PRI_FECS_METHOD_PUSH, FECS_METHOD_WATCHDOG)
-            .map_err(Gm107FecsError::Register)?;
+            start_falcon(io, GPCCS_FALCON_BASE)?;
+            start_falcon(io, FECS_FALCON_BASE)?;
 
-        let main_ctx = query_fecs_mailbox(io, delay_us, FECS_METHOD_DISCOVER_IMAGE_SIZE)?;
-        if main_ctx < 0x1000 {
-            return Err(Gm107FecsError::InvalidSize);
+            let mut waited = 0u32;
+            loop {
+                let mb0 = io
+                    .read32(NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX0)
+                    .map_err(Gm107FecsError::Register)?;
+                if !bar0_valid(mb0) {
+                    return Err(Gm107FecsError::BusLost);
+                }
+                if mb0 & 1 != 0 {
+                    break;
+                }
+                if waited >= GM107_FECS_POLL_TIMEOUT_US {
+                    return Err(Gm107FecsError::ReadyTimeout);
+                }
+                delay_us(GM107_FECS_POLL_STEP_US);
+                waited = waited.saturating_add(GM107_FECS_POLL_STEP_US);
+            }
+
+            io.write32(NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX0, 0)
+                .map_err(Gm107FecsError::Register)?;
+            io.write32(NV_PGRAPH_PRI_FECS_METHOD_DATA, FECS_WATCHDOG_TIMEOUT)
+                .map_err(Gm107FecsError::Register)?;
+            io.write32(NV_PGRAPH_PRI_FECS_METHOD_PUSH, FECS_METHOD_WATCHDOG)
+                .map_err(Gm107FecsError::Register)?;
+
+            let main_ctx = query_fecs_mailbox(io, delay_us, FECS_METHOD_DISCOVER_IMAGE_SIZE)?;
+            if main_ctx < 0x1000 {
+                return Err(Gm107FecsError::InvalidSize);
+            }
+            let zcull_ctx =
+                query_fecs_mailbox(io, delay_us, FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE)?;
+            let pm_ctx = query_fecs_mailbox(io, delay_us, FECS_METHOD_DISCOVER_PM_IMAGE_SIZE)?;
+            Ok(Gm107FecsSizes {
+                main_ctx,
+                zcull_ctx,
+                pm_ctx,
+            })
+        })();
+        if let Err(err) = res {
+            cleanup_gm107_gr_after_error(io, delay_us, true, true);
+            return Err(err);
         }
-        let zcull_ctx = query_fecs_mailbox(io, delay_us, FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE)?;
-        let pm_ctx = query_fecs_mailbox(io, delay_us, FECS_METHOD_DISCOVER_PM_IMAGE_SIZE)?;
-        Ok(Gm107FecsSizes {
-            main_ctx,
-            zcull_ctx,
-            pm_ctx,
-        })
+        res
     }
 
     /// Full standalone GM107 FECS/GPCCS non-secure boot: resets PGRAPH, waits for Falcon
@@ -3673,6 +3803,14 @@ mod tests {
         gpccs_scrub_polls: u32,
         fecs_cpuctl: u32,
         gpccs_cpuctl: u32,
+        fecs_itfen: u32,
+        gpccs_itfen: u32,
+        fecs_irqmclr: u32,
+        gpccs_irqmclr: u32,
+        fecs_running: bool,
+        gpccs_running: bool,
+        pgraph_reset_pulses: u32,
+        pgraph_was_cleared: bool,
         fecs_dmem: std::vec::Vec<u32>,
         fecs_imem: std::vec::Vec<u32>,
         gpccs_dmem: std::vec::Vec<u32>,
@@ -3686,12 +3824,17 @@ mod tests {
         started: std::vec::Vec<(u32, u32)>,
         mb0: u32,
         ready_polls: u32,
+        ready_done: bool,
         method_data: u32,
         queries: std::vec::Vec<(u32, u32)>,
         corrupt_fecs_imem_word0: bool,
         force_bus_lost_on: Option<u32>,
+        fail_read_once: Option<(u32, u32)>,
+        fail_write_once: Option<(u32, u32)>,
         never_ready: bool,
         never_scrub: bool,
+        query_timeout: bool,
+        invalid_main_ctx: bool,
     }
 
     impl MockGm107FecsBar0 {
@@ -3702,6 +3845,14 @@ mod tests {
                 gpccs_scrub_polls: 1,
                 fecs_cpuctl: 0x10,             // halted, ALIAS_EN=0
                 gpccs_cpuctl: 0x10 | (1 << 6), // halted, ALIAS_EN=1 (exercises alias path)
+                fecs_itfen: 0x3,
+                gpccs_itfen: 0x3,
+                fecs_irqmclr: 0,
+                gpccs_irqmclr: 0,
+                fecs_running: false,
+                gpccs_running: false,
+                pgraph_reset_pulses: 0,
+                pgraph_was_cleared: false,
                 fecs_dmem: std::vec::Vec::new(),
                 fecs_imem: std::vec::Vec::new(),
                 gpccs_dmem: std::vec::Vec::new(),
@@ -3715,23 +3866,44 @@ mod tests {
                 started: std::vec::Vec::new(),
                 mb0: 0,
                 ready_polls: 2,
+                ready_done: false,
                 method_data: 0,
                 queries: std::vec::Vec::new(),
                 corrupt_fecs_imem_word0: false,
                 force_bus_lost_on: None,
+                fail_read_once: None,
+                fail_write_once: None,
                 never_ready: false,
                 never_scrub: false,
+                query_timeout: false,
+                invalid_main_ctx: false,
             }
         }
     }
 
     impl crate::gpu::registers::RegisterIo for MockGm107FecsBar0 {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if let Some((reg, rem)) = self.fail_read_once {
+                if reg == offset {
+                    if rem == 0 {
+                        self.fail_read_once = None;
+                        return Err(NvStatus::NOT_SUPPORTED);
+                    }
+                    self.fail_read_once = Some((reg, rem - 1));
+                }
+            }
             if self.force_bus_lost_on == Some(offset) {
                 return Ok(0xbadf_5040);
             }
+            let is_gr_falcon = (0x0040_9000..0x0040_a000).contains(&offset)
+                || (0x0041_a000..0x0041_b000).contains(&offset);
+            if is_gr_falcon && (self.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH) == 0 {
+                return Ok(0xbadf_1100);
+            }
             match offset {
                 pre_gsp_boot::NV_PMC_ENABLE => Ok(self.pmc),
+                0x0040_9048 => Ok(self.fecs_itfen),
+                0x0041_a048 => Ok(self.gpccs_itfen),
                 0x0040_910c => {
                     if self.never_scrub {
                         Ok(0x6)
@@ -3789,13 +3961,14 @@ mod tests {
                     if self.mb0 != 0 {
                         return Ok(self.mb0);
                     }
-                    if self.never_ready {
+                    if !self.fecs_running || self.never_ready || self.ready_done {
                         return Ok(0);
                     }
                     if self.ready_polls > 0 {
                         self.ready_polls -= 1;
                         Ok(0)
                     } else {
+                        self.ready_done = true;
                         self.mb0 = 1;
                         Ok(1)
                     }
@@ -3805,8 +3978,49 @@ mod tests {
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if let Some((reg, rem)) = self.fail_write_once {
+                if reg == offset {
+                    if rem == 0 {
+                        self.fail_write_once = None;
+                        return Err(NvStatus::NOT_SUPPORTED);
+                    }
+                    self.fail_write_once = Some((reg, rem - 1));
+                }
+            }
+            let is_gr_falcon = (0x0040_9000..0x0040_a000).contains(&offset)
+                || (0x0041_a000..0x0041_b000).contains(&offset);
+            if is_gr_falcon && (self.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH) == 0 {
+                return Ok(());
+            }
             match offset {
-                pre_gsp_boot::NV_PMC_ENABLE => self.pmc = value,
+                pre_gsp_boot::NV_PMC_ENABLE => {
+                    let was_on = (self.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH) != 0;
+                    let now_on = (value & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH) != 0;
+                    self.pmc = value;
+                    if was_on && !now_on {
+                        self.pgraph_was_cleared = true;
+                        self.fecs_running = false;
+                        self.gpccs_running = false;
+                        self.fecs_dmem.clear();
+                        self.fecs_imem.clear();
+                        self.gpccs_dmem.clear();
+                        self.gpccs_imem.clear();
+                        self.mb0 = 0;
+                        if self.fecs_scrub_polls == 0 {
+                            self.fecs_scrub_polls = 1;
+                        }
+                        if self.gpccs_scrub_polls == 0 {
+                            self.gpccs_scrub_polls = 1;
+                        }
+                    } else if !was_on && now_on && self.pgraph_was_cleared {
+                        self.pgraph_was_cleared = false;
+                        self.pgraph_reset_pulses += 1;
+                    }
+                }
+                0x0040_9048 => self.fecs_itfen = value,
+                0x0041_a048 => self.gpccs_itfen = value,
+                0x0040_9014 => self.fecs_irqmclr |= value,
+                0x0041_a014 => self.gpccs_irqmclr |= value,
                 0x0040_91c0 => {
                     if value == pre_gsp_boot::FALCON_MEMC_AINCW {
                         self.fecs_dmem.clear();
@@ -3843,19 +4057,38 @@ mod tests {
                 }
                 0x0041_a188 => self.gpccs_tags.push(value),
                 0x0041_a184 => self.gpccs_imem.push(value),
-                0x0041_a100 | 0x0041_a130 | 0x0040_9100 | 0x0040_9130 => {
+                0x0041_a100 | 0x0041_a130 => {
                     self.started.push((offset, value));
+                    if (value & pre_gsp_boot::FALCON_CPUCTL_STARTCPU) != 0 {
+                        self.gpccs_running = true;
+                    }
+                }
+                0x0040_9100 | 0x0040_9130 => {
+                    self.started.push((offset, value));
+                    if (value & pre_gsp_boot::FALCON_CPUCTL_STARTCPU) != 0 {
+                        self.fecs_running = true;
+                    }
                 }
                 pre_gsp_boot::NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX0 => self.mb0 = value,
                 pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_DATA => self.method_data = value,
                 pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_PUSH => {
                     self.queries.push((value, self.method_data));
-                    self.mb0 = match value {
-                        pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE => 0x1_a900,
-                        pre_gsp_boot::FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE => 0x0_9600,
-                        pre_gsp_boot::FECS_METHOD_DISCOVER_PM_IMAGE_SIZE => 0x0_4000,
-                        _ => 0,
-                    };
+                    if !self.fecs_running || self.query_timeout {
+                        self.mb0 = 0;
+                    } else {
+                        self.mb0 = match value {
+                            pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE => {
+                                if self.invalid_main_ctx {
+                                    0x100
+                                } else {
+                                    0x1_a900
+                                }
+                            }
+                            pre_gsp_boot::FECS_METHOD_DISCOVER_ZCULL_IMAGE_SIZE => 0x0_9600,
+                            pre_gsp_boot::FECS_METHOD_DISCOVER_PM_IMAGE_SIZE => 0x0_4000,
+                            _ => 0,
+                        };
+                    }
                 }
                 _ => {}
             }
@@ -4027,6 +4260,171 @@ mod tests {
                 &mut |_| {}
             ),
             Err(pre_gsp_boot::Gm107FecsError::ReadyTimeout)
+        );
+    }
+
+    #[test]
+    fn gm107_fecs_boot_error_paths_restore_quiescent_gr_state() {
+        let imgs = pre_gsp_boot::Gm107FecsImages {
+            fecs_dmem: &[1, 2, 3, 4],
+            fecs_imem: &[5, 6, 7, 8],
+            gpccs_dmem: &[9, 10, 11, 12],
+            gpccs_imem: &[13, 14, 15, 16],
+        };
+        let fallback_ops =
+            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
+        let run_fallback = |io: &mut MockGm107FecsBar0| {
+            use crate::gpu::registers::RegisterIo;
+            pre_gsp_boot::exec_mmio_ops(
+                |op| match op {
+                    MmioOp::Read32 { reg } => io.read32(reg),
+                    MmioOp::Write32 { reg, val } => io.write32(reg, val).map(|()| 0),
+                    MmioOp::Poll32 { reg, .. } => io.read32(reg),
+                },
+                &fallback_ops,
+                || {},
+            )
+        };
+
+        // 1. Failure between PGRAPH disable and re-enable (post-disable PMC read fails once).
+        let mut io = MockGm107FecsBar0::new();
+        io.fail_read_once = Some((pre_gsp_boot::NV_PMC_ENABLE, 1));
+        assert_eq!(
+            pre_gsp_boot::boot_gm107_fecs_gpccs(chip::ChipId::Gm107, &imgs, &mut io, &mut |_| {}),
+            Err(pre_gsp_boot::Gm107FecsError::Register(
+                NvStatus::NOT_SUPPORTED
+            ))
+        );
+        assert_ne!(
+            io.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH,
+            0,
+            "PGRAPH must not be left disabled after post-disable read error"
+        );
+        assert!(!io.fecs_running && !io.gpccs_running);
+        assert_eq!(io.fecs_scrub_polls, 0);
+        assert_eq!(io.gpccs_scrub_polls, 0);
+        assert_eq!(io.mb0, 0);
+        assert_eq!(
+            run_fallback(&mut io),
+            Ok(0),
+            "fallback step-4 query must read clean halted 0, not PRI error"
+        );
+
+        // 2. Failure on PGRAPH re-enable write (second PMC write fails once).
+        let mut io = MockGm107FecsBar0::new();
+        io.fail_write_once = Some((pre_gsp_boot::NV_PMC_ENABLE, 1));
+        assert_eq!(
+            pre_gsp_boot::boot_gm107_fecs_gpccs(chip::ChipId::Gm107, &imgs, &mut io, &mut |_| {}),
+            Err(pre_gsp_boot::Gm107FecsError::Register(
+                NvStatus::NOT_SUPPORTED
+            ))
+        );
+        assert_ne!(
+            io.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH,
+            0,
+            "PGRAPH must be re-enabled after transient re-enable write failure"
+        );
+        assert!(!io.fecs_running && !io.gpccs_running);
+        assert_eq!(run_fallback(&mut io), Ok(0));
+
+        // 3. Failure during upload verification (VerifyMismatch): quiesce + reset pulse wipes partial upload.
+        let mut io = MockGm107FecsBar0::new();
+        io.corrupt_fecs_imem_word0 = true;
+        assert_eq!(
+            pre_gsp_boot::boot_gm107_fecs_gpccs(chip::ChipId::Gm107, &imgs, &mut io, &mut |_| {}),
+            Err(pre_gsp_boot::Gm107FecsError::VerifyMismatch)
+        );
+        assert_eq!(io.pgraph_reset_pulses, 2);
+        assert_ne!(io.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH, 0);
+        assert_eq!(io.fecs_itfen & 3, 0);
+        assert_eq!(io.gpccs_itfen & 3, 0);
+        assert_eq!(io.fecs_irqmclr, 0xffff_ffff);
+        assert_eq!(io.gpccs_irqmclr, 0xffff_ffff);
+        assert!(io.fecs_imem.is_empty() && io.gpccs_imem.is_empty());
+        assert!(!io.fecs_running && !io.gpccs_running);
+        assert_eq!(run_fallback(&mut io), Ok(0));
+
+        // 4. Partially started pair: GPCCS started, then FECS CPUCTL read fails.
+        let mut io = MockGm107FecsBar0::new();
+        io.fail_read_once = Some((
+            pre_gsp_boot::FECS_FALCON_BASE + pre_gsp_boot::FALCON_CPUCTL,
+            0,
+        ));
+        assert_eq!(
+            pre_gsp_boot::boot_gm107_fecs_gpccs(chip::ChipId::Gm107, &imgs, &mut io, &mut |_| {}),
+            Err(pre_gsp_boot::Gm107FecsError::Register(
+                NvStatus::NOT_SUPPORTED
+            ))
+        );
+        assert_eq!(io.started, std::vec![(0x0041_a130, 2)]);
+        assert_eq!(io.pgraph_reset_pulses, 2);
+        assert_ne!(io.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH, 0);
+        assert!(!io.gpccs_running, "cleanup must halt started GPCCS");
+        assert!(!io.fecs_running);
+        assert_eq!(io.fecs_itfen & 3, 0);
+        assert_eq!(io.gpccs_itfen & 3, 0);
+        assert_eq!(io.fecs_irqmclr, 0xffff_ffff);
+        assert_eq!(io.gpccs_irqmclr, 0xffff_ffff);
+        assert_eq!(run_fallback(&mut io), Ok(0));
+
+        // 5. Ready timeout after both Falcons started: cleanup stops both Falcons and clears mailbox.
+        let mut io = MockGm107FecsBar0::new();
+        io.never_ready = true;
+        assert_eq!(
+            pre_gsp_boot::boot_gm107_fecs_gpccs(chip::ChipId::Gm107, &imgs, &mut io, &mut |_| {}),
+            Err(pre_gsp_boot::Gm107FecsError::ReadyTimeout)
+        );
+        assert_eq!(io.started.len(), 2);
+        assert_eq!(io.pgraph_reset_pulses, 2);
+        assert_ne!(io.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH, 0);
+        assert!(!io.gpccs_running && !io.fecs_running);
+        assert_eq!(io.mb0, 0);
+        assert_eq!(run_fallback(&mut io), Ok(0));
+
+        // 6. Size query failure (InvalidSize and QueryTimeout): cleanup stops both Falcons and clears stale mailbox.
+        let mut io = MockGm107FecsBar0::new();
+        io.invalid_main_ctx = true;
+        assert_eq!(
+            pre_gsp_boot::boot_gm107_fecs_gpccs(chip::ChipId::Gm107, &imgs, &mut io, &mut |_| {}),
+            Err(pre_gsp_boot::Gm107FecsError::InvalidSize)
+        );
+        assert_eq!(io.pgraph_reset_pulses, 2);
+        assert_ne!(io.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH, 0);
+        assert!(!io.gpccs_running && !io.fecs_running);
+        assert_eq!(io.mb0, 0);
+        assert_eq!(run_fallback(&mut io), Ok(0));
+
+        let mut io = MockGm107FecsBar0::new();
+        io.query_timeout = true;
+        assert_eq!(
+            pre_gsp_boot::boot_gm107_fecs_gpccs(chip::ChipId::Gm107, &imgs, &mut io, &mut |_| {}),
+            Err(pre_gsp_boot::Gm107FecsError::QueryTimeout)
+        );
+        assert_eq!(io.pgraph_reset_pulses, 2);
+        assert_ne!(io.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH, 0);
+        assert!(!io.gpccs_running && !io.fecs_running);
+        assert_eq!(io.mb0, 0);
+        assert_eq!(run_fallback(&mut io), Ok(0));
+
+        // 7. Scrub timeout: keeps PGRAPH enabled, quiesces Falcons, does not double the 2 s busy-wait.
+        let mut io = MockGm107FecsBar0::new();
+        io.never_scrub = true;
+        let mut waited = 0u32;
+        assert_eq!(
+            pre_gsp_boot::boot_gm107_fecs_gpccs(chip::ChipId::Gm107, &imgs, &mut io, &mut |us| {
+                waited = waited.saturating_add(us);
+            }),
+            Err(pre_gsp_boot::Gm107FecsError::ScrubTimeout)
+        );
+        assert_ne!(io.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH, 0);
+        assert_eq!(io.fecs_itfen & 3, 0);
+        assert_eq!(io.gpccs_itfen & 3, 0);
+        assert_eq!(io.fecs_irqmclr, 0xffff_ffff);
+        assert_eq!(io.gpccs_irqmclr, 0xffff_ffff);
+        assert_eq!(io.mb0, 0);
+        assert!(
+            waited <= pre_gsp_boot::GM107_FECS_POLL_TIMEOUT_US + 20_000,
+            "scrub timeout cleanup must not add another full 2s busy-wait (waited {waited} us)"
         );
     }
 
