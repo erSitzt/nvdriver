@@ -6103,6 +6103,7 @@ impl LiveEngine {
             return Err((status::NO_MEMORY, false));
         }
         let mut next_dec = dec;
+        let mut fresh_small_pt: Option<u64> = None;
         let pt_small = if dec.aperture_small == mmu_v1::PdeAperture::VideoMemory
             && dec.addr_small != 0
         {
@@ -6160,13 +6161,23 @@ impl LiveEngine {
                 }
                 return Err((st, false));
             }
+            fresh_small_pt = Some(pt);
             pt
         };
 
-        let chunk_walk = mmu_v1::walk_va(chunk_va, 16).map_err(|st| (st, false))?;
+        let chunk_walk = match mmu_v1::walk_va(chunk_va, 16) {
+            Ok(w) => w,
+            Err(st) => {
+                if let Some(pt) = fresh_small_pt {
+                    let _ = self.abandoned_v1_map_links.push((pdb, pde_addr, pt, false));
+                }
+                return Err((st, false));
+            }
+        };
         let small_base = pt_small + u64::from(chunk_walk.small_pte_index) * 8;
         let dec_pte = mmu_v1::decode_pte(cur_big);
         let is_sparse_big = !dec_pte.valid && dec_pte.volatile;
+        let mut any_small_pte_written = false;
         for sub in 0..16u64 {
             let sub_va = chunk_va + sub * 0x1000;
             let pte_val = if (unmap_start..unmap_end).contains(&sub_va) {
@@ -6180,9 +6191,21 @@ impl LiveEngine {
             } else {
                 0
             };
-            if let Err((st, _)) = self.pramin_write64_checked(small_base + sub * 8, pte_val) {
+            if let Err((st, may_have_stored)) =
+                self.pramin_write64_checked(small_base + sub * 8, pte_val)
+            {
+                // If a freshly linked 128 KiB small table is still confirmed empty (the
+                // very first small-PTE write failed without storing), hand it to checked
+                // detached+invalidated cleanup instead of leaking an empty linked table.
+                // Keep any populated (or potentially populated) table linked.
+                if !any_small_pte_written && !may_have_stored {
+                    if let Some(pt) = fresh_small_pt {
+                        let _ = self.abandoned_v1_map_links.push((pdb, pde_addr, pt, false));
+                    }
+                }
                 return Err((st, false));
             }
+            any_small_pte_written = true;
         }
         // Publish all 4 KiB small PTEs before clearing the 64 KiB big PTE so live subpages
         // never briefly fault during demotion. Record `(pdb, big_pte_addr, cleared_subrange)`
@@ -6295,7 +6318,12 @@ impl LiveEngine {
                         return Err(st);
                     }
                 };
-                if cur_big != 0 {
+                if cur_big == 0 {
+                    // Big PTE is already confirmed zero: retire any stale demotion clear marker
+                    // so a subsequent partial unmap after this small-page remap cannot match it.
+                    self.pending_v1_demote_clears
+                        .retain_unordered(|r| r.0 != pdb || r.1 != big_pte_addr);
+                } else {
                     if !self.reserve_pending_unmap_invalidation(pdb) {
                         if demoted {
                             if self.flush_bus_checked().is_ok()
@@ -14676,7 +14704,14 @@ impl LiveEngine {
                 if self.pending_zcull_rollback.is_none() && self.pending_promote_rollbacks.is_empty()
                 {
                     if let Some(was_disabled) = self.pending_gr0_sched_restore {
-                        let _ = self.write_gr0_sched_bit_direct(was_disabled);
+                        if self.write_gr0_sched_bit_direct(was_disabled).is_err()
+                            && self.pending_gr0_sched_restore.is_some()
+                        {
+                            #[cfg(not(nv_rs_edu_guest))]
+                            if self.gpu_id != 0 {
+                                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                            }
+                        }
                     }
                 }
                 Err(st)
@@ -16284,8 +16319,11 @@ impl Engine for LiveEngine {
                 match self.alloc_vram(main_sz, 0x1000) {
                     Some(v) => v,
                     None => {
-                        if self.restore_gr0_sched(was_disabled).is_err() && self.gpu_id != 0 {
-                            unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                        if self.restore_gr0_sched(was_disabled).is_err() {
+                            #[cfg(not(nv_rs_edu_guest))]
+                            if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                            }
                         }
                         return status::NO_MEMORY;
                     }
@@ -16300,8 +16338,11 @@ impl Engine for LiveEngine {
                 if self.tsg_gr_ctxs.as_slice()[pos].vram == 0 {
                     self.tsg_gr_ctxs.as_mut_slice()[pos].vram = vram;
                 }
-                if self.restore_gr0_sched(was_disabled).is_err() && self.gpu_id != 0 {
-                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                if self.restore_gr0_sched(was_disabled).is_err() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
                 }
                 return st;
             }
@@ -16320,14 +16361,20 @@ impl Engine for LiveEngine {
             vram
         } else {
             if !self.tsg_gr_ctxs.reserve_one() {
-                if self.restore_gr0_sched(was_disabled).is_err() && self.gpu_id != 0 {
-                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                if self.restore_gr0_sched(was_disabled).is_err() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
                 }
                 return status::NO_MEMORY;
             }
             let Some(vram) = self.alloc_vram(main_sz, 0x1000) else {
-                if self.restore_gr0_sched(was_disabled).is_err() && self.gpu_id != 0 {
-                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                if self.restore_gr0_sched(was_disabled).is_err() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
                 }
                 return status::NO_MEMORY;
             };
@@ -16344,8 +16391,11 @@ impl Engine for LiveEngine {
                     zcull_mode: 1,
                     zcull_va: 0,
                 });
-                if self.restore_gr0_sched(was_disabled).is_err() && self.gpu_id != 0 {
-                    unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                if self.restore_gr0_sched(was_disabled).is_err() {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 && self.pending_gr0_sched_restore.is_some() {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
                 }
                 return st;
             }
