@@ -2550,14 +2550,16 @@ fn prepare_gm107_netlist(
 fn boot_gm107_netlist_fecs(
     guard: &mut LockedGpuRegisters,
     netlist: &Gm107NetlistStorage,
-) -> Result<u64, i32> {
+) -> Result<Option<u64>, i32> {
     use nv_rs_core::gpu::legacy_hal::{
         chip::ChipId,
         pre_gsp_boot::{self, Gm107FecsError},
     };
 
-    let images = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()).map_err(|_| -22)?;
-    let sizes = pre_gsp_boot::boot_gm107_fecs_gpccs(
+    let Ok(images) = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()) else {
+        return Ok(None);
+    };
+    let result = pre_gsp_boot::boot_gm107_fecs_gpccs(
         ChipId::Gm107,
         &images,
         &mut McRegisters(guard),
@@ -2565,8 +2567,8 @@ fn boot_gm107_netlist_fecs(
             // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
             unsafe { nv_rs_os_busy_us(us) }
         },
-    )
-    .map_err(|err| match err {
+    );
+    pre_gsp_boot::gm107_netlist_step4_outcome(result).map_err(|err| match err {
         Gm107FecsError::ScrubTimeout
         | Gm107FecsError::ReadyTimeout
         | Gm107FecsError::QueryTimeout => -110,
@@ -2575,8 +2577,7 @@ fn boot_gm107_netlist_fecs(
         Gm107FecsError::UnsupportedChip
         | Gm107FecsError::NetlistInvalid
         | Gm107FecsError::InvalidSize => -22,
-    })?;
-    Ok(u64::from(sizes.main_ctx))
+    })
 }
 
 #[inline(never)]
@@ -2855,8 +2856,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
         // 4. GM107 non-secure FECS/GPCCS netlist boot (`0x1147e08` in `gm20x.fw`, `_nv032796rm`)
         //    or FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        let main_ctx_size = if let Some(netlist) = gm107_netlist.as_ref() {
+        //    If netlist boot fails and cleanup confirms a quiescent GR state, fall through
+        //    to the legacy discovery path below so init is no worse than master.
+        let netlist_ctx_size = if let Some(netlist) = gm107_netlist.as_ref() {
             boot_gm107_netlist_fecs(&mut guard, netlist)?
+        } else {
+            None
+        };
+        let main_ctx_size = if let Some(sz) = netlist_ctx_size {
+            sz
         } else {
             let fecs_ops = pre_gsp_boot::fecs_method_push_mmio(
                 pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
