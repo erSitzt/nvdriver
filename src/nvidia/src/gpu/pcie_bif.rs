@@ -415,7 +415,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                 update_cleanup_err(&mut cleanup_err, err);
             }
         }
-        if wrote_137450 {
+        if wrote_137450 && restore_rate < target {
             if let Err(err) = io.write32(NV_XP_PEX_PLL_CTL, orig_137450) {
                 update_cleanup_err(&mut cleanup_err, err);
             }
@@ -526,7 +526,7 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         Ok(())
     })();
     macro_rules! rollback_prereqs {
-        ($io:expr) => {{
+        ($io:expr, $restore_cfg0:expr) => {{
             restore_if_modified($io, NV_XVE_PRIV_XV_0, s_88150);
             restore_if_modified($io, NV_XP_CYA_8B980, s_8b980);
             restore_if_modified($io, NV_XVE_DEVICE_CONTROL_STATUS, s_88080);
@@ -534,7 +534,9 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
             restore_if_modified($io, NV_XVE_PRIV_XV_708, s_88708);
             restore_if_modified($io, NV_XP_CYA_8C384, s_8c384);
             restore_if_modified($io, NV_XP_CYA_8B940, s_8b940);
-            restore_if_modified($io, NV_XP_PL_LINK_CONFIG_0, s_cfg0);
+            if $restore_cfg0 {
+                restore_if_modified($io, NV_XP_PL_LINK_CONFIG_0, s_cfg0);
+            }
             restore_if_modified($io, NV_XP_PL_CYA_1, s_cya1);
             restore_if_modified($io, NV_XP_PL_CYA_0, s_cya0);
             restore_if_modified($io, NV_XVE_LINK_CONTROL_STATUS_2, s_lcs2);
@@ -543,7 +545,7 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         }};
     }
     if let Err(err) = prereq_res {
-        rollback_prereqs!(io);
+        rollback_prereqs!(io, true);
         return Err(err);
     }
 
@@ -570,7 +572,9 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
                 if raised_upstream && set_rc == 0 {
                     let _ = set_upstream_tls(prev_upstream);
                 }
-                rollback_prereqs!(io);
+                // Preserve `cfg0`'s settled link-rate bits and idle directive rather than
+                // restoring an arbitrary pre-existing rate mismatch (e.g. Gen3 over Gen1).
+                rollback_prereqs!(io, false);
             }
             Err(err)
         }
@@ -1533,6 +1537,17 @@ mod tests {
         assert_eq!(busy.r137450, 0x8000_032a);
         assert_eq!(busy.r8b8c0, 0x10);
         assert_eq!(busy.lcs & LINK_CTRL_ASPM_MASK, 0x3);
+
+        // 5b. Polling timeout when cfg0 started Gen3-encoded (0x0000_5800) over a Gen1 link
+        //     must keep the settled Gen1 rate (2) and idle directive after prerequisite rollback.
+        let mut busy_gen3_cfg0 = LegacyBifMock::pascal_p4_gen1();
+        busy_gen3_cfg0.cfg0 = 0x0000_5800;
+        busy_gen3_cfg0.keep_cfg0_busy = true;
+        let res_busy_gen3 =
+            apply_legacy_bif_link_speed_with_upstream(4, || 4, |_| 0, &mut busy_gen3_cfg0, |_| {});
+        assert_eq!(res_busy_gen3, Err(NvStatus(0x65)));
+        assert_eq!((busy_gen3_cfg0.cfg0 >> 18) & 0x3, 2);
+        assert_eq!(busy_gen3_cfg0.cfg0 & 0xf, 0);
 
         // 6. Prerequisite write failure aborts even when before == target and rolls back prior writes.
         let mut prereq_fail = LegacyBifMock::pascal_p4_gen1();
