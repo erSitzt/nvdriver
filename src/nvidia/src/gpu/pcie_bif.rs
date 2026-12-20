@@ -7,12 +7,42 @@
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
+/// `NV_XVE_DEVICE_CAPABILITY` (`0x7c`: Extended Tag Field Supported bit 5 `0x20`).
+pub const NV_XVE_DEVICE_CAPABILITY: u32 = 0x0008_807c;
+/// `NV_XVE_DEVICE_CONTROL_STATUS` (`0x80`: Extended Tag Field Enable bit 8 `0x100`).
+pub const NV_XVE_DEVICE_CONTROL_STATUS: u32 = 0x0008_8080;
 /// `NV_XVE_LINK_CONTROL_STATUS` (PCIe capability Link Control/Status mirrored in BAR0).
 pub const NV_XVE_LINK_CONTROL_STATUS: u32 = 0x0008_8088;
 /// `NV_XVE_LINK_CONTROL_STATUS_2` (Target Link Speed in bits `[3:0]`).
 pub const NV_XVE_LINK_CONTROL_STATUS_2: u32 = 0x0008_80a8;
 /// `NV_XVE_PRIV_XV_0` (ASPM CYAs / L0s & L1 hardware disables).
 pub const NV_XVE_PRIV_XV_0: u32 = 0x0008_8150;
+/// `NV_XVE_PRIV_MISC_1` (Gen2/Gen3 ASPM/clock gating bits).
+pub const NV_XVE_PRIV_MISC_1: u32 = 0x0008_841c;
+/// `NV_XVE_PRIV_MISC_2` / LTR/CYA (`_nv017287rm`: `0x11b`).
+pub const NV_XVE_PRIV_MISC_2: u32 = 0x0008_8484;
+/// `NV_XVE_PRIV_XV_BLKCG2` (Gen2 bit 0 and Gen3 bit 12 hardware fuse/strap enables).
+pub const NV_XVE_PRIV_XV_BLKCG2_PCIE: u32 = 0x0008_8610;
+/// `NV_XVE_BAR_...` (`_nv017590rm`: sets bit 0).
+pub const NV_XVE_PRIV_XV_708: u32 = 0x0008_8708;
+/// `NV_XP_DL_MGR_0` (`SAFE_MODE` / ASPM gate bit 2 during link speed transitions).
+pub const NV_XP_DL_MGR_0: u32 = 0x0008_b8c0;
+/// `NV_XP_..._8B940` (`_nv017587rm`: bits `[4:0] = 2`).
+pub const NV_XP_CYA_8B940: u32 = 0x0008_b940;
+/// `NV_XP_..._8B980` (`_nv017074rm` via `_nv017297rm`: clears bits `[23:16]`).
+pub const NV_XP_CYA_8B980: u32 = 0x0008_b980;
+/// `NV_XP_PL_LINK_CONFIG_0` (Maxwell/Pascal/Volta target rate, lane width, and retrain trigger).
+pub const NV_XP_PL_LINK_CONFIG_0: u32 = 0x0008_c040;
+/// `NV_XP_PL_CYA_0` (max link speed strap bits `[23:20]` and target bits `[19:16]`).
+pub const NV_XP_PL_CYA_0: u32 = 0x0008_c1c0;
+/// `NV_XP_PL_CYA_1` (Gen3 equalization/CYA bits).
+pub const NV_XP_PL_CYA_1: u32 = 0x0008_c2c0;
+/// `NV_XP_CYA_8C384` (`_nv017590rm`: sets bits `0xc000_0004`).
+pub const NV_XP_CYA_8C384: u32 = 0x0008_c384;
+/// `NV_THERM` PCIe link power/clock gating enable (`_nv017283rm`: bit `0x81`).
+pub const NV_THERM_PCIE_GEN_CTRL: u32 = 0x0002_241c;
+/// `NV_PXP_...` (`_nv017783rm`: clears bit 31 and writes target Gen `[19:0]` ahead of Gen2/Gen3 link change).
+pub const NV_XP_PEX_PLL_CTL: u32 = 0x0013_7450;
 
 pub const LINK_CTRL_RETRAIN_BIT: u32 = 1 << 5;
 pub const LINK_STATUS_TRAINING_BIT: u32 = 1 << 27;
@@ -136,6 +166,251 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
         Err(_) => {
             if set_rc == 0 && (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32
             {
+                let _ = set_upstream_tls(prev_upstream);
+            }
+            None
+        }
+    }
+}
+
+fn update_reg<R: RegisterIo>(
+    io: &mut R,
+    offset: u32,
+    clear: u32,
+    set: u32,
+) -> Result<u32, NvStatus> {
+    let old = io.read32(offset)?;
+    let new = (old & !clear) | set;
+    if new != old {
+        io.write32(offset, new)?;
+    }
+    Ok(new)
+}
+
+/// Pascal `NV_XP_PL_LINK_CONFIG_0_MAX_LINK_RATE` (`[19:18]`): `0 = 8.0 GT/s (Gen3)`,
+/// `1 = 5.0 GT/s (Gen2)`, `2 = 2.5 GT/s (Gen1)` (observed directly on GP104 pre/post DEVINIT
+/// and matching `_nv017105rm` `gv100_link.rs`).
+#[inline]
+const fn pascal_link_rate_bits(speed: PcieSpeed) -> u32 {
+    match speed {
+        PcieSpeed::Gen3 | PcieSpeed::Gen4 | PcieSpeed::Gen5 => 0x0000_0000,
+        PcieSpeed::Gen2 => 0x0004_0000,
+        PcieSpeed::Gen1 => 0x0008_0000,
+    }
+}
+
+/// Pascal `NV_XP_PL_LINK_CONFIG_0_TARGET_TX_WIDTH` (`[22:20]`, `_nv017102rm`).
+#[inline]
+const fn pascal_lane_width_bits(lanes: u8) -> u32 {
+    match lanes {
+        1 => 0x0070_0000,
+        2 => 0x0060_0000,
+        4 => 0x0050_0000,
+        8 => 0x0040_0000,
+        _ => 0,
+    }
+}
+
+/// Resolves the maximum supported PCIe generation for pre-GSP Maxwell/Pascal
+/// from `_nv017283rm` hardware straps (`0x88610`, `0x8c1c0[23:20]`)
+/// clamped by the upstream root port / bridge `PCI_EXP_LNKCAP`.
+pub fn resolve_legacy_bif_max_speed<R: RegisterIo>(
+    io: &mut R,
+    upstream_raw: u32,
+) -> Result<PcieSpeed, NvStatus> {
+    let r88610 = io.read32(NV_XVE_PRIV_XV_BLKCG2_PCIE)?;
+    let mut gen2_ok = (r88610 & 0x1) != 0;
+    let mut gen3_ok = ((r88610 >> 12) & 0x1) != 0;
+
+    let cap_8c1c0 = (io.read32(NV_XP_PL_CYA_0)? >> 20) & 0xf;
+    if cap_8c1c0 == 2 {
+        gen3_ok = false;
+    } else if cap_8c1c0 == 1 {
+        gen2_ok = false;
+        gen3_ok = false;
+    }
+
+    let hw_max = if gen3_ok {
+        PcieSpeed::Gen3
+    } else if gen2_ok {
+        PcieSpeed::Gen2
+    } else {
+        PcieSpeed::Gen1
+    };
+    Ok(hw_max.min(resolve_upstream_max_speed(upstream_raw, hw_max)))
+}
+
+fn poll_xp_link_config_idle<R: RegisterIo>(
+    io: &mut R,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<u32, NvStatus> {
+    for _ in 0..200 {
+        let val = io.read32(NV_XP_PL_LINK_CONFIG_0)?;
+        if val != u32::MAX && (val & 0x1f) == 0 {
+            return Ok(val);
+        }
+        delay_us(250);
+    }
+    Err(NvStatus(0x65))
+}
+
+fn trigger_pascal_xp_link_change<R: RegisterIo>(
+    io: &mut R,
+    target: PcieSpeed,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+    let lcs = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+    let before = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
+    let lanes = ((lcs >> 20) & 0x3f) as u8;
+    let orig_aspm = lcs & LINK_CTRL_ASPM_MASK;
+    if orig_aspm != 0 {
+        io.write32(NV_XVE_LINK_CONTROL_STATUS, lcs & !LINK_CTRL_ASPM_MASK)?;
+    }
+
+    let orig_8b8c0 = io.read32(NV_XP_DL_MGR_0)?;
+    let res = (|| -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+        if (orig_8b8c0 & 0x4) == 0 {
+            io.write32(NV_XP_DL_MGR_0, orig_8b8c0 | 0x4)?;
+        }
+        // `_nv017783rm` (called from `_nv017102rm` when `bif+0x980` is enabled for
+        // Maxwell/Pascal): clears bit 31 (`0x8000_0000`) and updates bits `[19:0]` of
+        // `0x137450` to the requested link speed (`target as u32`) before `0x8c040` trigger.
+        let _ = update_reg(io, NV_XP_PEX_PLL_CTL, 0x800f_ffff, target as u32);
+        let cfg0_base = poll_xp_link_config_idle(io, delay_us)?;
+        let cfg0_target = (cfg0_base & !0x007c_0000)
+            | pascal_link_rate_bits(target)
+            | pascal_lane_width_bits(lanes);
+        for _ in 0..20 {
+            io.write32(NV_XP_PL_LINK_CONFIG_0, cfg0_target)?;
+            if io.read32(NV_XP_PL_LINK_CONFIG_0)? == cfg0_target {
+                break;
+            }
+            delay_us(50);
+        }
+
+        let trigger = (cfg0_target & !0xf) | 0x1;
+        let mut observed = before;
+        let mut matched = false;
+        for _ in 0..11 {
+            io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
+            poll_xp_link_config_idle(io, delay_us)?;
+            let st = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+            if st != u32::MAX {
+                observed = PcieSpeed::from_raw(((st >> 16) & 0xf) as u8).unwrap_or(before);
+                if observed == target {
+                    matched = true;
+                    break;
+                }
+            }
+            delay_us(1_000);
+        }
+        if !matched {
+            let _ = update_reg(
+                io,
+                NV_XP_PL_LINK_CONFIG_0,
+                0x000c_0000,
+                pascal_link_rate_bits(observed),
+            );
+            return Err(NvStatus(0xffff));
+        }
+        Ok((before, observed))
+    })();
+
+    let _ = io.write32(NV_XP_DL_MGR_0, orig_8b8c0);
+    if orig_aspm != 0 {
+        if let Ok(cur_lcs) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
+            let _ = io.write32(
+                NV_XVE_LINK_CONTROL_STATUS,
+                (cur_lcs & !LINK_CTRL_ASPM_MASK) | orig_aspm,
+            );
+        }
+    }
+    res
+}
+
+/// Applies stock 580.178.04 Maxwell/Pascal BIF link-speed initialization
+/// (`_nv017283rm` power/CYA setup followed by `_nv017102rm` `NV_XP_PL_LINK_CONFIG_0`
+/// link training up to `min(hw_cap, upstream_max)`).
+pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
+    upstream_raw: u32,
+    get_upstream_tls: impl FnOnce() -> u32,
+    mut set_upstream_tls: impl FnMut(u32) -> i32,
+    io: &mut R,
+    mut delay_us: impl FnMut(u32),
+) -> Option<(PcieSpeed, PcieSpeed, PcieSpeed)> {
+    let target = resolve_legacy_bif_max_speed(io, upstream_raw).ok()?;
+    if target < PcieSpeed::Gen2 {
+        return None;
+    }
+    let bif = PcieBifState::new(target);
+    let before = bif.read_link_status(io).ok()?.speed;
+
+    let _ = update_reg(io, NV_THERM_PCIE_GEN_CTRL, 0, 0x81);
+    if target >= PcieSpeed::Gen3 {
+        let _ = update_reg(io, NV_XVE_PRIV_MISC_1, 0x4000_2000, 0);
+    } else {
+        let _ = update_reg(io, NV_XVE_PRIV_MISC_1, 0x2000, 0xc000_0000);
+    }
+    let orig_lcs2 = io.read32(NV_XVE_LINK_CONTROL_STATUS_2).ok()?;
+    let target_lcs2 = (orig_lcs2 & !0xf) | (target as u32);
+    if target_lcs2 != orig_lcs2 {
+        io.write32(NV_XVE_LINK_CONTROL_STATUS_2, target_lcs2).ok()?;
+    }
+    let cya0_target = ((target as u32) & 0xf) << 16;
+    let _ = update_reg(io, NV_XP_PL_CYA_0, 0x000f_0000, cya0_target);
+    // `_nv017283rm`: Gen2/Gen3 (`!bif+0x956`) clear `0x0080_0005` and set bit 13 (`0x2000`);
+    // Gen4 (`bif+0x956`, `10d27d`) clears `0x0080_2005`. `_nv017787rm` then clears `[22:19]`.
+    if target >= PcieSpeed::Gen4 {
+        let _ = update_reg(io, NV_XP_PL_CYA_1, 0x0080_2005, 0);
+    } else {
+        let _ = update_reg(io, NV_XP_PL_CYA_1, 0x0080_0005, 0x2000);
+    }
+    // `_nv017787rm` (bound to OBJBIF+0x2f8 for Maxwell/Pascal) clears bits [22:19] (`0x0078_0000`)
+    // in `NV_XP_PL_CYA_1` after the Gen2/Gen3 CYA setup so Gen3 link training is unmasked.
+    let _ = update_reg(io, NV_XP_PL_CYA_1, 0x0078_0000, 0);
+    let _ = update_reg(
+        io,
+        NV_XP_PL_LINK_CONFIG_0,
+        0x000c_0000,
+        pascal_link_rate_bits(before),
+    );
+    // Remainder of stock `_nv017632rm` (`bifStateLoad`) prerequisite sequence ahead of
+    // `_nv017756rm` -> `_nv017102rm`:
+    //   * `_nv017590rm` (`0x4f0`): `0x8b940[4:0]=2`, `0x8c384 |= 0xc000_0004`, `0x88708 |= 1`
+    //   * `_nv017287rm` (`0x330`): `0x88484 = 0x11b`
+    //   * `0x8807c & 0x20`: `0x88080 |= 0x100` (Extended Tag Field Enable)
+    //   * `_nv017290rm`/`_nv017297rm` (`0x4a0`/`0x4a8`): `0x8b980[23:16]=0`, `0x88150 |= 0x180`
+    let _ = update_reg(io, NV_XP_CYA_8B940, 0x1f, 0x2);
+    let _ = update_reg(io, NV_XP_CYA_8C384, 0, 0xc000_0004);
+    let _ = update_reg(io, NV_XVE_PRIV_XV_708, 0, 0x1);
+    let _ = io.write32(NV_XVE_PRIV_MISC_2, 0x11b);
+    if let Ok(devcap) = io.read32(NV_XVE_DEVICE_CAPABILITY) {
+        if (devcap & 0x20) != 0 {
+            let _ = update_reg(io, NV_XVE_DEVICE_CONTROL_STATUS, 0, 0x100);
+        }
+    }
+    let _ = update_reg(io, NV_XP_CYA_8B980, 0x00ff_0000, 0);
+    let _ = update_reg(io, NV_XVE_PRIV_XV_0, 0, 0x180);
+
+    if before >= target {
+        return Some((before, target, before));
+    }
+
+    let prev_upstream = get_upstream_tls();
+    let raised_upstream = (1..=5).contains(&prev_upstream) && prev_upstream < target as u32;
+    let set_rc = if raised_upstream {
+        set_upstream_tls(target as u32)
+    } else {
+        -1
+    };
+
+    match trigger_pascal_xp_link_change(io, target, &mut delay_us) {
+        Ok((b, after)) => Some((b, target, after)),
+        Err(_) => {
+            if target_lcs2 != orig_lcs2 {
+                let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2);
+            }
+            if raised_upstream && set_rc == 0 {
                 let _ = set_upstream_tls(prev_upstream);
             }
             None
@@ -783,5 +1058,246 @@ mod tests {
         assert_eq!(err, Err((NvStatus(0x20), Some(PcieSpeed::Gen3))));
         assert_eq!(rf.lcs2_writes, 2);
         assert_eq!(rf.retrain_strobes, 1);
+    }
+
+    #[test]
+    fn legacy_bif_max_speed_and_transition_match_pascal_rea() {
+        struct LegacyBifMock {
+            r2241c: u32,
+            r8807c: u32,
+            r88080: u32,
+            lcs: u32,
+            lcs2: u32,
+            r88150: u32,
+            r8841c: u32,
+            r88484: u32,
+            r88610: u32,
+            r88708: u32,
+            r8b8c0: u32,
+            r8b940: u32,
+            r8b980: u32,
+            cfg0: u32,
+            cya0: u32,
+            cya1: u32,
+            r8c384: u32,
+            r137450: u32,
+            promote_on_trigger: Option<u32>,
+            keep_cfg0_busy: bool,
+            triggers: u32,
+            saw_dl_mgr_safe_mode: bool,
+        }
+        impl LegacyBifMock {
+            fn pascal_p4_gen1() -> Self {
+                Self {
+                    r2241c: 0,
+                    r8807c: 0x012c_8de1, // PCI_EXP_DEVCAP with ExtTagSupported (bit 5)
+                    r88080: 0x0010_2000,
+                    lcs: (16 << 20) | (1 << 16) | 0x3, // Gen1 x16, ASPM L0s+L1
+                    lcs2: 1,
+                    r88150: 0,
+                    r8841c: 0x4000_2000,
+                    r88484: 0,
+                    r88610: 0x0000_1001, // Gen2 + Gen3 HW fuses
+                    r88708: 0,
+                    r8b8c0: 0x10,
+                    r8b940: 0,
+                    r8b980: 0x00ff_0000,
+                    cfg0: 0x0008_5800,
+                    cya0: 0x0003_0036,
+                    cya1: 0x00f8_0005,
+                    r8c384: 0,
+                    r137450: 0x8000_032a,
+                    promote_on_trigger: Some(3),
+                    keep_cfg0_busy: false,
+                    triggers: 0,
+                    saw_dl_mgr_safe_mode: false,
+                }
+            }
+        }
+        impl RegisterIo for LegacyBifMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_THERM_PCIE_GEN_CTRL => self.r2241c,
+                    NV_XVE_DEVICE_CAPABILITY => self.r8807c,
+                    NV_XVE_DEVICE_CONTROL_STATUS => self.r88080,
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    NV_XVE_PRIV_XV_0 => self.r88150,
+                    NV_XVE_PRIV_MISC_1 => self.r8841c,
+                    NV_XVE_PRIV_MISC_2 => self.r88484,
+                    NV_XVE_PRIV_XV_BLKCG2_PCIE => self.r88610,
+                    NV_XVE_PRIV_XV_708 => self.r88708,
+                    NV_XP_DL_MGR_0 => self.r8b8c0,
+                    NV_XP_CYA_8B940 => self.r8b940,
+                    NV_XP_CYA_8B980 => self.r8b980,
+                    NV_XP_PL_LINK_CONFIG_0 => self.cfg0,
+                    NV_XP_PL_CYA_0 => self.cya0,
+                    NV_XP_PL_CYA_1 => self.cya1,
+                    NV_XP_CYA_8C384 => self.r8c384,
+                    NV_XP_PEX_PLL_CTL => self.r137450,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_THERM_PCIE_GEN_CTRL => self.r2241c = value,
+                    NV_XVE_DEVICE_CONTROL_STATUS => self.r88080 = value,
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_PRIV_XV_0 => self.r88150 = value,
+                    NV_XVE_PRIV_MISC_1 => self.r8841c = value,
+                    NV_XVE_PRIV_MISC_2 => self.r88484 = value,
+                    NV_XVE_PRIV_XV_708 => self.r88708 = value,
+                    NV_XP_DL_MGR_0 => {
+                        if value == 0x14 {
+                            self.saw_dl_mgr_safe_mode = true;
+                        }
+                        self.r8b8c0 = value;
+                    }
+                    NV_XP_CYA_8B940 => self.r8b940 = value,
+                    NV_XP_CYA_8B980 => self.r8b980 = value,
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if (value & 1) != 0 {
+                            self.triggers += 1;
+                            if self.keep_cfg0_busy {
+                                self.cfg0 = value;
+                            } else {
+                                self.cfg0 = value & !0x1f;
+                                if let Some(sp) = self.promote_on_trigger {
+                                    self.lcs = (self.lcs & !(0xf << 16)) | ((sp & 0xf) << 16);
+                                }
+                            }
+                        } else {
+                            self.cfg0 = value;
+                        }
+                    }
+                    NV_XP_PL_CYA_0 => self.cya0 = value,
+                    NV_XP_PL_CYA_1 => self.cya1 = value,
+                    NV_XP_CYA_8C384 => self.r8c384 = value,
+                    NV_XP_PEX_PLL_CTL => self.r137450 = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        // 1. Cap resolution: P4 on Gen4 root port -> Gen3; Gen2 slot -> Gen2; mining card -> Gen1.
+        let mut p4 = LegacyBifMock::pascal_p4_gen1();
+        assert_eq!(
+            resolve_legacy_bif_max_speed(&mut p4, 4),
+            Ok(PcieSpeed::Gen3)
+        );
+        assert_eq!(
+            resolve_legacy_bif_max_speed(&mut p4, 2),
+            Ok(PcieSpeed::Gen2)
+        );
+        p4.cya0 = 0x0021_0000;
+        assert_eq!(
+            resolve_legacy_bif_max_speed(&mut p4, 4),
+            Ok(PcieSpeed::Gen2)
+        );
+        p4.cya0 = 0x0031_0000;
+        p4.r88610 = 0; // Gen1-only mining card fuse
+        assert_eq!(
+            resolve_legacy_bif_max_speed(&mut p4, 4),
+            Ok(PcieSpeed::Gen1)
+        );
+        assert_eq!(
+            apply_legacy_bif_link_speed_with_upstream(4, || 4, |_| 0, &mut p4, |_| {}),
+            None
+        );
+
+        // 2. Full Pascal Gen1 -> Gen3 transition matches _nv017283rm + _nv017102rm bitfields,
+        //    leaves upstream Gen4 TLS untouched, triggers 0x8c040, and restores ASPM & 0x8b8c0.
+        let mut p4 = LegacyBifMock::pascal_p4_gen1();
+        let mut upstream_tls = 4u32;
+        let init_upstream = upstream_tls;
+        let mut upstream_writes = 0u32;
+        let res = apply_legacy_bif_link_speed_with_upstream(
+            4,
+            || init_upstream,
+            |v| {
+                upstream_tls = v;
+                upstream_writes += 1;
+                0
+            },
+            &mut p4,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
+        assert_eq!(upstream_writes, 0);
+        assert_eq!(p4.triggers, 1);
+        assert_eq!(p4.r2241c & 0x81, 0x81);
+        assert_eq!(p4.r8841c & 0x4000_2000, 0);
+        assert_eq!(p4.lcs2 & 0xf, 3);
+        assert_eq!(p4.cya0 & 0x000f_0000, 0x0003_0000);
+        assert_eq!(p4.cya1 & 0x00f8_2005, 0x2000);
+        assert_eq!(p4.r8b940 & 0x1f, 0x2);
+        assert_eq!(p4.r8c384 & 0xc000_0004, 0xc000_0004);
+        assert_eq!(p4.r88708 & 0x1, 0x1);
+        assert_eq!(p4.r88484, 0x11b);
+        assert_eq!(p4.r88080 & 0x100, 0x100);
+        assert_eq!(p4.r8b980 & 0x00ff_0000, 0);
+        assert_eq!(p4.r88150 & 0x180, 0x180);
+        assert_eq!(p4.r137450 & 0x800f_ffff, 3);
+        assert_eq!((p4.cfg0 >> 18) & 0x3, 0); // Pascal Gen3 rate encoding = 0x00000
+        assert_eq!((p4.cfg0 >> 20) & 0x7, 0); // x16 width = 0
+        assert_eq!(p4.r8b8c0, 0x10);
+        assert_eq!(p4.lcs & LINK_CTRL_ASPM_MASK, 0x3);
+        assert!(p4.saw_dl_mgr_safe_mode);
+
+        // 3. Gen2 slot with x8 lanes + Gen1 upstream TLS raises bridge to Gen2 and trains 0x880a8=2,
+        //    0x8c040 rate=1 (0x40000) & width=x8 (0x400000).
+        let mut gen2_x8 = LegacyBifMock {
+            lcs: (8 << 20) | (1 << 16),
+            ..LegacyBifMock::pascal_p4_gen1()
+        };
+        gen2_x8.promote_on_trigger = Some(2);
+        let mut gen2_tls = 1u32;
+        let init_gen2_tls = gen2_tls;
+        let res2 = apply_legacy_bif_link_speed_with_upstream(
+            2,
+            || init_gen2_tls,
+            |v| {
+                gen2_tls = v;
+                0
+            },
+            &mut gen2_x8,
+            |_| {},
+        );
+        assert_eq!(
+            res2,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen2, PcieSpeed::Gen2))
+        );
+        assert_eq!(gen2_tls, 2);
+        assert_eq!(gen2_x8.r8841c & 0xc000_2000, 0xc000_0000);
+        assert_eq!(gen2_x8.cya1 & 0x00f8_2005, 0x2000);
+        assert_eq!(gen2_x8.cfg0, 0x0044_5800);
+
+        // 4. Failed link change restores original LCS2, upstream bridge TLS, ASPM, and 0x8b8c0.
+        let mut fail = LegacyBifMock::pascal_p4_gen1();
+        fail.promote_on_trigger = None;
+        let mut fail_tls = 1u32;
+        let init_fail_tls = fail_tls;
+        let res_fail = apply_legacy_bif_link_speed_with_upstream(
+            3,
+            || init_fail_tls,
+            |v| {
+                fail_tls = v;
+                0
+            },
+            &mut fail,
+            |_| {},
+        );
+        assert_eq!(res_fail, None);
+        assert_eq!(fail.triggers, 11);
+        assert_eq!(fail_tls, 1);
+        assert_eq!(fail.lcs2 & 0xf, 1);
+        assert_eq!((fail.cfg0 >> 18) & 0x3, 2); // reverted to Gen1 (0x80000)
+        assert_eq!(fail.r8b8c0, 0x10);
+        assert_eq!(fail.lcs & LINK_CTRL_ASPM_MASK, 0x3);
     }
 }

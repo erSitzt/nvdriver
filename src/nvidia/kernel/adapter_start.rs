@@ -1968,6 +1968,29 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     )
 }
 
+/// Applies stock 580.178.04 automatic Maxwell/Pascal BIF link speed initialization
+/// (`_nv017283rm` + `_nv017102rm`), raising Gen2/Gen3-capable GPUs up to
+/// `min(hw_cap, upstream_max)`.
+#[inline(never)]
+fn apply_legacy_bif_pcie_gen<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    io: &mut R,
+    delay_us: impl FnMut(u32),
+) -> Option<(
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    nv_rs_core::gpu::pcie_bif::PcieSpeed,
+)> {
+    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
+    nv_rs_core::gpu::pcie_bif::apply_legacy_bif_link_speed_with_upstream(
+        upstream_raw,
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        io,
+        delay_us,
+    )
+}
+
 #[inline(never)]
 fn run_first_open_stages(
     lease: &GpuLease,
@@ -2849,13 +2872,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     );
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
-    // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let _ = apply_opt_in_pcie_gen_override(
-        pci,
-        &mut guard,
-        nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    // Opt-in PCIe link-speed override (#168) when `force_pcie_gen` / map is configured,
+    // or stock 580.178.04 automatic Maxwell/Pascal BIF link training (`_nv017283rm` +
+    // `_nv017102rm`) when `force_pcie_gen == 0`.
+    let req_gen = effective_force_pcie_gen(pci);
+    if req_gen == 0 {
+        let _ = apply_legacy_bif_pcie_gen(pci, &mut guard, |us| unsafe { nv_rs_os_busy_us(us) });
+    } else if req_gen >= 2 {
+        let _ = apply_opt_in_pcie_gen_override(
+            pci,
+            &mut guard,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        );
+    }
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
