@@ -443,6 +443,70 @@ unsafe extern "C" {
         out_page_count: *mut u32,
         out_pin_token: *mut u64,
     ) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_acpi_nvpcf_present() -> bool;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_acpi_eval_nvpcf_dsm(
+        subfunc: u32,
+        in_buf: *const u8,
+        in_len: u16,
+        out_buf: *mut u8,
+        inout_len: *mut u16,
+    ) -> i32;
+}
+
+/// Host CPU-RM handler for `0x0000_013b` (`NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO`)
+/// backed by ACPI `\_SB.NPCF._DSM` when present on laptop platforms.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn handle_host_nvpcf_013b(
+    node: &Node,
+    caller_is_admin: bool,
+    params: &mut [u8],
+) -> nv_rs_abi::NvStatus {
+    use nv_rs_core::gpu::nvpcf;
+    use nv_rs_core::rmapi::status;
+
+    if params.len() != nvpcf::LEN_NVPCF_GET_POWER_MODE_INFO_580 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let gpu_id = nv_rs_core::le::idx::u32(params, 4);
+    let gpu_present = node.gpus.facts(gpu_id).is_some();
+    let scratch_bytes = 2 * nvpcf::NVPCF_DSM_SCRATCH_BYTES;
+    let raw = crate::ga10x_gsp::alloc_zeroed(scratch_bytes);
+    if raw.is_null() {
+        return status::INSUFFICIENT_RESOURCES;
+    }
+    // SAFETY: `alloc_zeroed` returned `scratch_bytes` exclusively owned writable bytes.
+    let scratch = unsafe { core::slice::from_raw_parts_mut(raw, scratch_bytes) };
+    let (s_in, s_out) = scratch.split_at_mut(nvpcf::NVPCF_DSM_SCRATCH_BYTES);
+    let st = nvpcf::handle_nvpcf_013b(
+        params,
+        gpu_present,
+        caller_is_admin,
+        s_in,
+        s_out,
+        |subfunc, inp, out| {
+        let mut len = out.len().min(u16::MAX as usize) as u16;
+        let in_ptr = if inp.is_empty() {
+            core::ptr::null()
+        } else {
+            inp.as_ptr()
+        };
+        let in_len = inp.len().min(u16::MAX as usize) as u16;
+        // SAFETY: `in_ptr` is null when `in_len == 0` or points to `in_len` readable bytes;
+        // `out.as_mut_ptr()` points to `len` writable bytes; `len` is a valid stack local.
+        let rc = unsafe {
+            nv_rs_acpi_eval_nvpcf_dsm(subfunc, in_ptr, in_len, out.as_mut_ptr(), &mut len)
+        };
+        if rc == 0 && usize::from(len) <= out.len() {
+            Some(usize::from(len))
+        } else {
+            None
+        }
+    });
+    crate::ga10x_gsp::free(raw);
+    st
 }
 
 /// Updates `GpuFacts` and Linux `/sys/class/hwmon` from an active GSP-RM telemetry poll.
@@ -3109,10 +3173,13 @@ pub(crate) unsafe fn activate_runtime(
             let uuid =
                 nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(try_rd).unwrap_or(f.uuid);
             f.uuid = uuid;
+            refresh_live_pdi_from_fuses(f, &try_rd);
             refresh_live_fb_geometry(f, &rd);
             bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
             f.vbios_clocks = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_clocks(&rd);
+            f.thermal_event_regs = nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             f.perf_test_spec = nv_rs_core::rmapi::nvml_ctrl::read_prom_perf_test_spec(&rd);
+            f.vbios_volt3x_built = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
@@ -3573,6 +3640,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                 facts.vbios_volt_pwm =
                     nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
+                facts.vbios_volt3x_built =
+                    nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
                 vbios_pwr_limits = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                 facts.vbios_ina3221 = nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ina3221(&rd);
             } else {
@@ -3696,6 +3765,20 @@ pub(crate) unsafe fn activate_legacy_runtime(
                             facts.vbios_clocks,
                             factory_oc,
                         );
+                        // Last on this page cache: a page this read fails to fetch stays marked
+                        // failed, so it must not come before the independent readers above.
+                        let acpi_volt3x =
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(|addr| {
+                                acpi_cache.read32(addr, acpi_fetch)
+                            });
+                        let acpi_volt3x = if acpi_cache.take_read_failure() {
+                            None
+                        } else {
+                            acpi_volt3x
+                        };
+                        facts.vbios_volt3x_built = acpi_volt3x.or_else(|| {
+                            nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd)
+                        });
                     }
                 }
                 if bios.is_none() {
@@ -3705,6 +3788,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_ecc_capable(&rd);
                     facts.vbios_volt_pwm =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt_pwm_v50(&rd);
+                    facts.vbios_volt3x_built =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built(&rd);
                     vbios_pwr_limits =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_pwr_limits(&rd);
                     facts.vbios_ina3221 =
@@ -3742,15 +3827,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
             if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
                 facts.ecc_enabled = (ecc_ctl & 1) != 0;
             }
-            if let Some((low, high)) = nv_rs_core::rmapi::gpu::pdi_fuse_offsets(facts) {
-                use nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses;
-                facts.gp100_pdi = try_rd(u64::from(low))
-                    .zip(try_rd(u64::from(high)))
-                    .and_then(|(low, high)| gp100_pdi_from_fuses(low, high));
-            } else {
-                facts.gp100_pdi = None;
-            }
+            refresh_live_pdi_from_fuses(facts, &try_rd);
             refresh_live_fb_geometry(facts, &rd);
+            facts.thermal_event_regs = if profile.id.is_pascal() {
+                nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd)
+            } else {
+                None
+            };
             refresh_live_pcie_link_caps(facts, pci);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
@@ -4508,6 +4591,16 @@ pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {
 
 #[cfg(nv_rs_edu_guest)]
 pub(crate) unsafe fn is_replayable_fault_buffer_enabled() -> bool {
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn gpu_replayable_fault_buffer_enabled(gpu_id: u32) -> bool {
+    unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).gpu_fault_buffer_enabled(gpu_id) }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn gpu_replayable_fault_buffer_enabled(_gpu_id: u32) -> bool {
     false
 }
 
@@ -6100,6 +6193,20 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
             Err(error) => error,
         }
     }
+}
+
+/// Refreshes `facts.gp100_pdi` from the chip's `0x21000` PDI fuse pair when mapped.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn refresh_live_pdi_from_fuses(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    try_rd: &impl Fn(u64) -> Option<u32>,
+) {
+    facts.gp100_pdi = nv_rs_core::rmapi::gpu::pdi_fuse_offsets(facts).and_then(|(low, high)| {
+        try_rd(u64::from(low))
+            .zip(try_rd(u64::from(high)))
+            .and_then(|(lo, hi)| nv_rs_core::rmapi::gpu::gp100_pdi_from_fuses(lo, hi))
+    });
 }
 
 /// Refreshes pre-GSP framebuffer, L2 cache, and DRAM bus geometry from BAR0 after Devinit/POST.
@@ -7880,7 +7987,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
                     &caller,
                 )
             {
-                let cmd = u32::from_le_bytes([top[8], top[9], top[10], top[11]]);
+                let client = nv_rs_core::le::idx::u32(top, 0);
+                let object = nv_rs_core::le::idx::u32(top, 4);
+                let cmd = nv_rs_core::le::idx::u32(top, 8);
+                let serialized = nv_rs_core::le::idx::u32(top, 12) & 0x4 != 0;
+                if cmd == nv_rs_core::gpu::nvpcf::CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO
+                    && client == object
+                    && !serialized
+                    && nv_rs_acpi_nvpcf_present()
+                {
+                    let st = handle_host_nvpcf_013b(&*node, caller.admin, params_slice);
+                    nv_rs_core::le::idx::put_u32(top, 28, st.0);
+                    return 0;
+                }
                 if cmd != 0x2080_1702 {
                     if let Some(target_gpu) =
                         (&*node).escape_target_gpu_id(escape, top, params_slice)
@@ -10140,5 +10259,45 @@ mod dmabuf_hybrid_bar1_tests {
         ops.unmap_dyn(c1);
         assert_eq!(ops.hw.stats().unwrap().0, initial_avail);
         ops.hw.clear_and_free();
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod live_pdi_tests {
+    use super::refresh_live_pdi_from_fuses;
+    use nv_rs_core::rmapi::gpu::GpuFacts;
+
+    #[test]
+    fn refresh_live_pdi_populates_mapped_chips_and_clears_unmapped_or_faulted() {
+        let mut facts = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0); // GV100
+        refresh_live_pdi_from_fuses(&mut facts, &|off| match off {
+            0x2_1344 => Some(0x9b0d_ace3),
+            0x2_1348 => Some(0x0000_59ab),
+            0x2_1358 => Some(0xdead_beef),
+            _ => None,
+        });
+        assert_eq!(facts.gp100_pdi, Some(0x59ab_9b0d_ace3));
+
+        // Faulty high word clears prior PDI instead of keeping stale value.
+        refresh_live_pdi_from_fuses(&mut facts, &|off| match off {
+            0x2_1344 => Some(0x9b0d_ace3),
+            0x2_1348 => Some(0xbadf_1100),
+            _ => None,
+        });
+        assert_eq!(facts.gp100_pdi, None);
+
+        // GP106 reads 0x21344/0x21348, GM200 leaves it cleared.
+        let mut gp106 = GpuFacts::new(0x1360_00a1, 0x1c03_10de, 0, 0);
+        refresh_live_pdi_from_fuses(&mut gp106, &|off| match off {
+            0x2_1344 => Some(0x577c_0e88),
+            0x2_1348 => Some(0x0000_2461),
+            _ => None,
+        });
+        assert_eq!(gp106.gp100_pdi, Some(0x2461_577c_0e88));
+
+        let mut gm200 = GpuFacts::new(0x1200_00a1, 0x17c8_10de, 0, 0);
+        gm200.gp100_pdi = Some(0x1111_2222_3333);
+        refresh_live_pdi_from_fuses(&mut gm200, &|_| Some(0x1234_5678));
+        assert_eq!(gm200.gp100_pdi, None);
     }
 }

@@ -73,6 +73,7 @@
 #ifdef CONFIG_COMPAT
 #include <linux/compat.h>
 #endif
+#include "acpi_power_adapter.h"
 #include "dmabuf_p2p.h"
 #include "gpu_owner.h"
 #include "ioctl_policy.h"
@@ -1255,6 +1256,25 @@ static struct cdev nv_rs_compat_gpu_cdev;
 static bool nv_rs_compat_ctl_registered;
 static bool nv_rs_compat_gpu_registered;
 
+static unsigned int device_file_uid;
+static unsigned int device_file_gid;
+static unsigned int device_file_mode = 0666U;
+module_param_named(NVreg_DeviceFileUID, device_file_uid, uint, 0444);
+MODULE_PARM_DESC(NVreg_DeviceFileUID,
+                 "Configured device-node UID reported in /proc/driver/nvidia/params; non-zero creates devtmpfs nodes with mode 0600 until udev applies ownership (default 0)");
+module_param_named(NVreg_DeviceFileGID, device_file_gid, uint, 0444);
+MODULE_PARM_DESC(NVreg_DeviceFileGID,
+                 "Configured device-node GID reported in /proc/driver/nvidia/params; non-zero creates devtmpfs nodes with mode 0600 until udev applies group (default 0)");
+module_param_named(NVreg_DeviceFileMode, device_file_mode, uint, 0444);
+MODULE_PARM_DESC(NVreg_DeviceFileMode,
+                 "Initial character device-node mode masked to rw bits (default 0666; 0 falls back to root-only 0600 in devtmpfs until udev applies permissions)");
+
+u16 nv_rs_device_file_initial_mode(void)
+{
+    return (u16)nv_rs_devnode_initial_mode(device_file_mode, device_file_uid, device_file_gid);
+}
+EXPORT_SYMBOL_GPL(nv_rs_device_file_initial_mode);
+
 #if defined(NV_RS_CLASS_DEVNODE_CONST_DEV) || (!defined(NV_RS_KBUILD_PROBED) && LINUX_VERSION_CODE >= KERNEL_VERSION(6, 2, 0))
 static char *nv_rs_compat_devnode(const struct device *dev, umode_t *mode)
 #else
@@ -1263,7 +1283,7 @@ static char *nv_rs_compat_devnode(struct device *dev, umode_t *mode)
 {
     (void)dev;
     if (mode)
-        *mode = 0666;
+        *mode = nv_rs_device_file_initial_mode();
     return NULL;
 }
 
@@ -1356,9 +1376,13 @@ static void nv_rs_caps_chrdev_exit(void)
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 {
     struct nv_rs_proc_params_live live = {
+        .device_file_uid = device_file_uid,
+        .device_file_gid = device_file_gid,
+        .device_file_mode = device_file_mode & 0666U,
         .unpriv_profiling = nv_rs_unpriv_profiling(),
         .nvlink = nv_rs_nvlink_enabled(),
         .enable_resizable_bar = nv_rs_pci_resizable_bar_enabled(),
+        .enable_pcie_relaxed_ordering = nv_rs_pci_relaxed_ordering_mode(),
     };
 
     (void)v;
@@ -1575,8 +1599,7 @@ static const char *nv_rs_supported_str(bool supported)
 /* nv_procfs_read_power (580.178.04 nv-procfs.c) with rm_get_power_info's values, then nvdriver's own lines.
  * GC6 / GC-OFF: RmGetGpuGcxSupport, from the GSP-RM static config; "Not Supported" without one (stock's
  * PDB_PROP_GPU_UNIX_DYNAMIC_POWER_SUPPORTED is clear before Turing). S0ix status: s0ix_pm_enabled, never set
- * here (no EnableS0ixPowerManagement). Dynamic Boost: os_get_dynamic_boost_support answers "Not Supported"
- * when NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO is NOT_SUPPORTED, and this driver does not serve it. */
+ * here (no EnableS0ixPowerManagement). Dynamic Boost: reflects live ACPI \_SB.NPCF presence (0x0000_013b). */
 static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
 {
     struct nv_rs_rmapi_gpu_node *node = m->private;
@@ -1585,8 +1608,10 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     s64 transitions = node ? atomic64_read(&node->idle_pstate_transitions) : 0;
     s64 idle_secs = node ? atomic64_read(&node->idle_pstate_total_secs) : 0;
     s64 cap_mw = node ? atomic64_read(&node->power_cap_mw) : 0;
+    struct nv_rs_laptop_tgp_snapshot tgp;
 
     (void)v;
+    nv_rs_laptop_tgp_snapshot(&tgp);
     seq_puts(m, "Runtime D3 status:          Not supported\n");
     seq_puts(m, "Video Memory:               Active\n");
     seq_puts(m, "\nGPU Hardware Support:\n");
@@ -1595,7 +1620,8 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
     seq_puts(m, "S0ix Power Management:\n");
     seq_printf(m, " Platform Support:          %s\n", nv_rs_supported_str(nv_rs_platform_supports_s0ix()));
     seq_puts(m, " Status:                    Disabled\n\n");
-    seq_puts(m, "Notebook Dynamic Boost:     Not Supported\n\n");
+    seq_printf(m, "Notebook Dynamic Boost:     %s\n\n",
+               nv_rs_supported_str(nv_rs_acpi_nvpcf_present()));
     seq_printf(m, "Idle P-State Governor:      %s\n", nv_rs_idle_pstate_mode_str(mode));
     seq_printf(m, "Idle P-State Transitions:   %lld\n", (long long)transitions);
     seq_printf(m, "Idle P-State Total Seconds: %lld\n", (long long)idle_secs);
@@ -1605,13 +1631,19 @@ static int nv_rs_proc_gpu_power_show(struct seq_file *m, void *v)
                    (unsigned long long)cap_mw % 1000ULL, (long long)cap_mw);
     else
         seq_puts(m, "Power Limit Override:       Default\n");
+    if (!tgp.allow_override)
+        seq_puts(m, "Laptop TGP Override:        Disabled\n");
+    else if (tgp.target_mw == 0)
+        seq_puts(m, "Laptop TGP Override:        Armed (Default)\n");
+    else
+        seq_printf(m, "Laptop TGP Override:        Armed (%u mW target)\n", tgp.target_mw);
     return 0;
 }
 
 static int nv_rs_proc_gpu_registry_show(struct seq_file *m, void *v)
 {
     (void)v;
-    seq_printf(m, "RuntimeEngines=%u\nLivePciIrq=%u\nDynBar1P2P=%u\nUnlockAdaTensor=%u\nUnlockNvencSessions=%u\nDisableCudaP2=%u\nGpcClkOffsetMhz=%d\nMemClkOffsetMhz=%d\nDisableEcc=%u\nUnprivProfiling=%u\nIdlePstate=%u\nIdlePstateDelayS=%u\nIdlePstateGpcKhz=%u\n",
+    seq_printf(m, "RuntimeEngines=%u\nLivePciIrq=%u\nDynBar1P2P=%u\nUnlockAdaTensor=%u\nUnlockNvencSessions=%u\nDisableCudaP2=%u\nGpcClkOffsetMhz=%d\nMemClkOffsetMhz=%d\nGpcClkMaxMhz=%u\nDisableEcc=%u\nUnprivProfiling=%u\nIdlePstate=%u\nIdlePstateDelayS=%u\nIdlePstateGpcKhz=%u\n",
                nv_rs_runtime_engines() ? 1u : 0u,
                nv_rs_live_pci_irq() ? 1u : 0u,
                nv_rs_dyn_bar1_p2p() ? 1u : 0u,
@@ -1620,6 +1652,7 @@ static int nv_rs_proc_gpu_registry_show(struct seq_file *m, void *v)
                nv_rs_disable_cuda_p2() ? 1u : 0u,
                nv_rs_gpc_clk_offset_mhz(),
                nv_rs_mem_clk_offset_mhz(),
+               nv_rs_gpc_clk_max_mhz(),
                nv_rs_disable_ecc() ? 1u : 0u,
                nv_rs_unpriv_profiling() ? 1u : 0u,
                nv_rs_idle_pstate() ? 1u : 0u,
@@ -12392,7 +12425,7 @@ static const struct file_operations nv_rs_rmapi_gpu_cdev_operations = {
 };
 static struct miscdevice nv_rs_rmapi_device = {
     .minor = MISC_DYNAMIC_MINOR, .name = "nvidia-rs-rmapi-ctl",
-    .fops = &nv_rs_rmapi_operations, .mode = 0666,
+    .fops = &nv_rs_rmapi_operations,
 };
 
 /* NV_IS_CONSOLE_MAPPED (nv.h): a console at the start of the FB BAR (OS BAR 1) or at IMEM BAR (OS BAR 3) + 16 MiB. */
@@ -12497,7 +12530,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     node->misc.minor = MISC_DYNAMIC_MINOR;
     node->misc.name = node->name;
     node->misc.fops = &nv_rs_rmapi_gpu_operations;
-    node->misc.mode = 0666;
+    node->misc.mode = nv_rs_device_file_initial_mode();
     nv_rs_rmapi_lock_acquire();
     node->read32 = desc->read32;
     node->release = desc->release;
@@ -13145,9 +13178,14 @@ static bool nv_rs_pgraph_rc_inflight_is_stale(void)
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
 static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
 
+/* Folds another request for the same runtime, instance and Xid into a queued one. An Xid 31
+ * (Pascal MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so
+ * the first record is kept whole rather than combining address words of different faults. */
 static void nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot,
                                        u32 ex_mask, u32 detail, u32 warp_esr)
 {
+    if (slot->xid_code == 31u)
+        return;
     slot->ex_mask |= ex_mask;
     if (slot->xid_code == 32u) {
         slot->detail |= detail;
@@ -13884,6 +13922,7 @@ int nv_rs_rmapi_node_init(void)
 #endif
     nv_rs_rmapi_state = state;
     nv_rs_pat_pool_init();
+    nv_rs_rmapi_device.mode = nv_rs_device_file_initial_mode();
     result = misc_register(&nv_rs_rmapi_device);
     if (result) {
         nv_rs_pat_pool_exit();
