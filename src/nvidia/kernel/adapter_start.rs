@@ -1989,11 +1989,12 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
 }
 
 /// Applies stock 580.178.04 automatic Maxwell/Pascal BIF link speed initialization
-/// (`_nv017283rm` + `_nv017102rm`), raising Gen2/Gen3-capable GPUs up to
-/// `min(hw_cap, upstream_max)`.
+/// (`_nv017282rm`/`_nv017281rm` + `_nv017786rm`, `_nv017590rm`, `_nv017286rm`, and
+/// `_nv017105rm`), raising Gen2/Gen3-capable GPUs up to `min(hw_cap, upstream_max)`.
 #[inline(never)]
 fn apply_legacy_bif_pcie_gen<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
+    chip_id: nv_rs_core::gpu::legacy_hal::chip::ChipId,
     io: &mut R,
     delay_us: impl FnMut(u32),
 ) -> Result<
@@ -2002,10 +2003,11 @@ fn apply_legacy_bif_pcie_gen<R: nv_rs_core::gpu::registers::RegisterIo>(
         nv_rs_core::gpu::pcie_bif::PcieSpeed,
         nv_rs_core::gpu::pcie_bif::PcieSpeed,
     )>,
-    NvStatus,
+    nv_rs_core::gpu::pcie_bif::LegacyBifError,
 > {
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
     nv_rs_core::gpu::pcie_bif::apply_legacy_bif_link_speed_with_upstream(
+        nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id),
         upstream_raw,
         || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
         |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
@@ -2897,25 +2899,33 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     // Opt-in PCIe link-speed override (#168) when `force_pcie_gen` / map is configured,
-    // or stock 580.178.04 automatic Maxwell/Pascal BIF link training (`_nv017283rm` +
-    // `_nv017102rm`) when `force_pcie_gen == 0` with no per-BDF opt-out.
+    // or stock 580.178.04 automatic Maxwell/Pascal BIF link training (`_nv017282rm`/
+    // `_nv017281rm` + `_nv017105rm`) when `force_pcie_gen == 0` with no per-BDF opt-out.
     match effective_pcie_gen_action(pci) {
         nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::AutoLegacyBif => {
-            match apply_legacy_bif_pcie_gen(pci, &mut guard, |us| unsafe { nv_rs_os_busy_us(us) })
-            {
+            match apply_legacy_bif_pcie_gen(pci, profile.id, &mut guard, |us| unsafe {
+                nv_rs_os_busy_us(us)
+            }) {
                 Ok(Some((before, target, after))) => {
                     let note =
                         ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
                     unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, note) };
                 }
                 Ok(None) => {}
-                Err(status) => {
+                Err(err) => {
                     unsafe {
                         nv_rs_bringup_note(
                             pci,
                             NOTE_LEGACY_PCIE_GEN,
-                            0x8000_0000 | (status.0 & 0x7fff_ffff),
+                            0x8000_0000 | (err.status.0 & 0x7fff_ffff),
                         );
+                        if let Some(cleanup_status) = err.cleanup_status {
+                            nv_rs_bringup_note(
+                                pci,
+                                NOTE_LEGACY_PCIE_GEN,
+                                0x8100_0000 | (cleanup_status.0 & 0x00ff_ffff),
+                            );
+                        }
                     }
                 }
             }
