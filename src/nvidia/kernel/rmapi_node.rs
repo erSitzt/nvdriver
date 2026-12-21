@@ -3440,9 +3440,6 @@ pub(crate) unsafe fn bind_channel_context(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return nv_rs_core::rmapi::status::INVALID_CHANNEL;
         };
-        node.classes
-            .channels
-            .set_context_bound(client, handle, true);
         if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
             if eng.active && !resources.is_empty() {
                 use nv_rs_core::rmapi::channel::{Engine, PromoteEntry};
@@ -3461,15 +3458,24 @@ pub(crate) unsafe fn bind_channel_context(
                     entries[i].gpu_virt_addr = resources[i].1;
                     entries[i].initialize = true;
                 }
-                return eng.promote_ctx(
+                let st = eng.promote_ctx(
                     info.gpu,
                     info.group_id,
                     info.id,
                     info.instance,
                     &entries[..count],
                 );
+                if st == nv_rs_core::rmapi::status::OK {
+                    node.classes
+                        .channels
+                        .set_context_bound(client, handle, true);
+                }
+                return st;
             }
         }
+        node.classes
+            .channels
+            .set_context_bound(client, handle, true);
         nv_rs_core::rmapi::status::OK
     }
 }
