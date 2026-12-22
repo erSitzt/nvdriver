@@ -180,7 +180,7 @@ def restore_group(bdfs, report):
         part = report["restored_each"][bdf] = {}
         try:
             restore(bdf, part)
-        except (OSError, SystemExit) as error:
+        except (OSError, subprocess.TimeoutExpired, SystemExit) as error:
             part["error"] = str(error)
             failures.append(f"{bdf}: {error}")
         if REPLACEMENT.exists():

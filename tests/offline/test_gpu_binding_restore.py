@@ -23,12 +23,14 @@ class RestoreTargetTests(unittest.TestCase):
     extra = "0000:04:00.0"
 
     def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True,
-                    dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None, fail=()):
+                    dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None, fail=(),
+                    rmmod_timeout=False):
         """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
         has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading").
         pin_survives_unbind: rmmod fails even after the unbind (retained DMA keeps the pin).
         bdfs: the GPUs named on the command line (default: only the target).
-        fail: (driver, "bind" or "unbind", GPU) writes that raise OSError."""
+        fail: (driver, "bind" or "unbind", GPU) writes that raise OSError.
+        rmmod_timeout: rmmod does not return in time and the module stays loaded."""
         bdfs = bdfs or [self.target]
         self.unbinds = 0
         with tempfile.TemporaryDirectory() as td:
@@ -76,6 +78,8 @@ class RestoreTargetTests(unittest.TestCase):
 
             def unload(cmd, **_kwargs):
                 self.assertEqual(cmd, ["rmmod", "nvidia_rs"])
+                if rmmod_timeout:
+                    raise subprocess.TimeoutExpired(cmd, 120)
                 if pin_survives_unbind or (dma_pinned and any(replacement.iterdir())):
                     return subprocess.CompletedProcess(
                         cmd, 1, "", "rmmod: ERROR: Module nvidia_rs is in use")
@@ -216,6 +220,14 @@ class RestoreTargetTests(unittest.TestCase):
         self.assertEqual((result, unloads, binds), (1, 1, 0))
         self.assertIn("still loaded", report["error"])
         self.assertEqual(report["bindings_final"], {bdf: None for bdf in both})
+
+    def test_group_restore_reports_an_unload_timeout_and_binds_nothing(self):
+        both = [self.target, self.peer]
+        result, report, unloads, binds = self.run_restore(
+            "nvidia_rs", "nvidia_rs", bdfs=both, rmmod_timeout=True)
+        self.assertEqual((result, unloads, binds), (1, 1, 0))
+        self.assertIn("timed out", report["restored_each"][self.peer]["error"])
+        self.assertIn("still loaded", report["error"])
 
     def test_only_restore_takes_several_gpus(self):
         with (mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
