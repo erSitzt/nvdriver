@@ -215,6 +215,15 @@ struct ExecCtx<'a, I: Io> {
 
 impl<'a, I: Io> ExecCtx<'a, I> {
     #[inline]
+    fn gpio_defaults(&mut self, opcode: u8, offset: u16, excluded: &[u8]) -> Result<(), ExecError> {
+        self.io
+            .configure_gpio(self.rom, excluded)
+            .map_err(|err| match err {
+                -95 => ExecError::UnsupportedOpcode { opcode, offset },
+                err => ExecError::Io(err),
+            })
+    }
+
     fn is_exec(&self) -> bool {
         (self.execute == 1) || ((self.execute & 5) == 5)
     }
@@ -619,12 +628,10 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                     off += 1;
                 }
                 0x8e => {
-                    // INIT_GPIO
+                    // INIT_GPIO: all primary DCB GPIO defaults, that is INIT_GPIO_NE without
+                    // an exclusion list (nouveau `init_gpio`, MIT).
                     if self.is_exec() {
-                        return Err(ExecError::UnsupportedOpcode {
-                            opcode: op,
-                            offset: op_off,
-                        });
+                        self.gpio_defaults(op, op_off, &[])?;
                     }
                     off += 1;
                 }
@@ -745,16 +752,7 @@ impl<'a, I: Io> ExecCtx<'a, I> {
                         .get(off + 2..end)
                         .ok_or(ExecError::Truncated(op_off))?;
                     if self.is_exec() {
-                        self.io.configure_gpio(self.rom, excluded).map_err(|err| {
-                            if err == -95 {
-                                ExecError::UnsupportedOpcode {
-                                    opcode: op,
-                                    offset: op_off,
-                                }
-                            } else {
-                                ExecError::Io(err)
-                            }
-                        })?;
+                        self.gpio_defaults(op, op_off, excluded)?;
                     }
                     off = end;
                 }
