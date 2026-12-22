@@ -1081,6 +1081,71 @@ pub(crate) fn maxwell1_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<boo
     }
     Ok(ready)
 }
+/// Progress of the opt-in P0 switch: outcome, then detail.
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_M10_P0: u32 = 0x4d31_0010;
+
+/// Tesla M10, `m10_p0_boost=1`: raises the clocks before any engine runs.
+///
+/// Refusals keep the boot clocks and are not an error. After a failed switch the die needs a bus
+/// reset, so the POST claim stays as the partial-POST marker and bring-up stops.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn m10_raise_p0(guard: &mut LockedGpuRegisters, device: u16) -> Result<(), i32> {
+    use nv_rs_core::gpu::gm107_m10_p0::{self, Error, Outcome};
+    /// Keeps the register window for the whole switch: nobody else may read BAR0 while MEMX has
+    /// the framebuffer paused.
+    struct Window<'a>(&'a mut LockedGpuRegisters);
+    impl gm107_m10_p0::Io for Window<'_> {
+        fn read32(&mut self, reg: u32) -> Result<u32, i32> {
+            self.0.read(reg)
+        }
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), i32> {
+            self.0.write(reg, value)
+        }
+        fn wait_us(&mut self, us: u32) {
+            unsafe { nv_rs_os_sleep_us(us) };
+        }
+    }
+    let pci = guard.pci_token();
+    // PCI config mirror: subsystem device and vendor.
+    let subsystem = guard.read(0x0008_802c)?;
+    let Some(mut image) = HeapBuf::alloc(0x1_0000) else {
+        return Ok(());
+    };
+    for (index, word) in image.as_mut_slice().chunks_exact_mut(4).enumerate() {
+        let value = guard.read(rom::PROM_BASE + index as u32 * 4)?;
+        nv_rs_core::le::idx::put_u32(word, 0, value);
+    }
+    let previous = guard.devinit_progress().get();
+    guard
+        .devinit_progress()
+        .set(DevinitProgress::LaunchIncomplete);
+    let result = gm107_m10_p0::raise(&mut Window(guard), device, subsystem, image.as_slice());
+    let (code, detail) = match result {
+        Ok(Outcome::Raised) => (0, 0),
+        Ok(Outcome::AlreadyRaised) => (1, 0),
+        Err(Error::UnsupportedBoard) => (2, subsystem),
+        Err(Error::EntryState { reg, .. }) => (3, reg),
+        Err(Error::Vbios) => (4, 0),
+        Err(Error::Pmu(step)) => (5, step),
+        Err(Error::Lost) => (6, 0),
+        Err(Error::Incomplete(detail)) => (7, detail),
+        Err(Error::Io(status)) => (8, status as u32),
+    };
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_M10_P0, code);
+        nv_rs_bringup_note(pci, NOTE_M10_P0 + 1, detail);
+    }
+    match result {
+        Ok(_) => {}
+        Err(error) if error.is_harmless() => {}
+        Err(_) => return Err(-5),
+    }
+    guard.devinit_progress().set(previous);
+    Ok(())
+}
+
 #[cfg(test)]
 #[path = "devinit_bringup_tests.rs"]
 mod runtime_vram_tests;

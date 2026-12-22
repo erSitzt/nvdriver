@@ -386,6 +386,12 @@ void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
     pr_info("nvidia_rs: GV100 PMU power gpu=0x%08x stage=%u a=0x%x b=0x%x c=0x%x\n",
             gpu_id, stage, a, b, c);
 }
+static bool m10_p0_boost;
+module_param(m10_p0_boost, bool, 0444);
+MODULE_PARM_DESC(m10_p0_boost, "Opt-in P0 clocks (core 1037 MHz, memory 2600 MHz) on the Tesla M10 (10de:13bd) only, set once before the engines start. No way back without a bus reset and no thermal limit. (default: 0)");
+bool nv_rs_m10_p0_boost(void);
+bool nv_rs_m10_p0_boost(void) { return m10_p0_boost; }
+
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
 MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");

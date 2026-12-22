@@ -40,6 +40,8 @@ unsafe extern "C" {
     fn nv_rs_vram_limit_mb() -> u32;
     fn nv_rs_vram_limit_mb_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_force_pcie_gen() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_m10_p0_boost() -> bool;
     fn nv_rs_force_pcie_gen_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_p100_hbm_ndiv() -> u32;
     fn nv_rs_p100_hbm_ndiv_map_copy(out: *mut u8, cap: usize) -> usize;
@@ -2848,7 +2850,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm108
                 )
             {
-                let probed = crate::devinit_bringup::maxwell1_probe_bit_i(&mut guard);
+                let mut probed = crate::devinit_bringup::maxwell1_probe_bit_i(&mut guard);
+                if matches!(probed, Ok(true)) && unsafe { nv_rs_m10_p0_boost() } {
+                    probed = crate::devinit_bringup::m10_raise_p0(&mut guard, lease.device()?)
+                        .map(|()| true);
+                }
                 if !matches!(probed, Ok(true)) {
                     // This refusal runs before runtime activation, for an error as
                     // much as for an unready probe: hand back the bus mastering
