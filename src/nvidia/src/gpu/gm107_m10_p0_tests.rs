@@ -201,11 +201,43 @@ fn rom() -> Option<Vec<u8>> {
 #[test]
 fn both_entry_states_reach_p0() {
     let Some(rom) = rom() else { return };
-    for (entry, name, core, duty, graphics) in [
-        (&ENTRY_POST, "post", Core::Base, 0x48, 0x0001_2908),
-        (&ENTRY_STOCK, "stock", Core::Base, 0x48, 0x0001_2908),
-        (&ENTRY_POST, "post2", Core::Load, 0x57, 0x0001_2c08),
-        (&ENTRY_STOCK, "stock2", Core::Load, 0x57, 0x0001_2c08),
+    for (entry, name, core, duty, graphics, hub07, hub06) in [
+        (
+            &ENTRY_POST,
+            "post",
+            Core::Base,
+            0x48,
+            0x0001_2908,
+            0x0001_441d,
+            0x0001_2711,
+        ),
+        (
+            &ENTRY_STOCK,
+            "stock",
+            Core::Base,
+            0x48,
+            0x0001_2908,
+            0x0001_441d,
+            0x0001_2711,
+        ),
+        (
+            &ENTRY_POST,
+            "post2",
+            Core::Load,
+            0x57,
+            0x0001_2c08,
+            0x0001_260f,
+            0x0001_3415,
+        ),
+        (
+            &ENTRY_STOCK,
+            "stock2",
+            Core::Load,
+            0x57,
+            0x0001_2c08,
+            0x0001_260f,
+            0x0001_3415,
+        ),
     ] {
         let mut die = Die::new(entry);
         assert_eq!(
@@ -215,7 +247,8 @@ fn both_entry_states_reach_p0() {
         for (reg, value) in [
             (0x02_0344, duty),
             (0x13_7004, graphics),
-            (0x13_7044, 0x0001_441d),
+            (0x13_7044, hub07),
+            (0x13_70e4, hub06),
             (0x13_7100, 5),
             (0x13_717c, 0x6000_0103),
             (0x13_7270, 0x8120_0301),
