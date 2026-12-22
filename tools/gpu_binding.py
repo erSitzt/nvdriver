@@ -166,12 +166,13 @@ def restore_group(bdfs, report):
         if peers:
             raise SystemExit(f"cannot unload nvidia_rs; also bound to {', '.join(peers)}")
         # Leave the last one bound: restore() unbinds it, unloads the module and rebinds it.
+        report["group_unbound"] = []
         for name in bound[:-1]:
             try:
                 write(replacement / "unbind", name)
             except OSError as error:
                 raise SystemExit(f"could not unbind {name} from nvidia_rs: {error}") from error
-        report["group_unbound"] = bound[:-1]
+            report["group_unbound"].append(name)
         bdfs = bound[-1:] + [name for name in bdfs if name not in bound[-1:]]
     report["restored_each"] = {}
     failures = []
@@ -179,9 +180,14 @@ def restore_group(bdfs, report):
         part = report["restored_each"][bdf] = {}
         try:
             restore(bdf, part)
-        except SystemExit as error:
+        except (OSError, SystemExit) as error:
             part["error"] = str(error)
             failures.append(f"{bdf}: {error}")
+        if REPLACEMENT.exists():
+            # The first restore() unloads the module. No GPU goes to nvidia while it is still loaded.
+            failures.append("nvidia_rs is still loaded, no further GPU was bound to nvidia; "
+                            "run the same restore again once it can be unloaded")
+            break
     if failures:
         raise SystemExit("; ".join(failures))
 

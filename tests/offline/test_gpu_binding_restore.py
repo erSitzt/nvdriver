@@ -23,11 +23,12 @@ class RestoreTargetTests(unittest.TestCase):
     extra = "0000:04:00.0"
 
     def run_restore(self, target_driver, peer_driver, peer_class="0x030200", module_loaded=True,
-                    dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None):
+                    dma_pinned=False, pin_survives_unbind=False, bdfs=None, extra=None, fail=()):
         """dma_pinned: rmmod fails while a GPU is still bound to nvidia_rs, as when the driver
         has enabled DMA ("DMA ownership pins nvidia_rs; unbind this GPU before unloading").
         pin_survives_unbind: rmmod fails even after the unbind (retained DMA keeps the pin).
-        bdfs: the GPUs named on the command line (default: only the target)."""
+        bdfs: the GPUs named on the command line (default: only the target).
+        fail: (driver, "bind" or "unbind", GPU) writes that raise OSError."""
         bdfs = bdfs or [self.target]
         self.unbinds = 0
         with tempfile.TemporaryDirectory() as td:
@@ -63,6 +64,8 @@ class RestoreTargetTests(unittest.TestCase):
 
             def bind(path, bdf):
                 self.assertIn(bdf, bdfs)
+                if (path.parent.name, path.name, bdf) in fail:
+                    raise OSError(19, "No such device")
                 if path == replacement / "unbind":
                     self.unbinds += 1
                     (devices / bdf / "driver").unlink()
@@ -185,6 +188,34 @@ class RestoreTargetTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertIn(self.extra, report["error"])
         self.assertEqual((self.unbinds, unloads, binds), (0, 0, 0))
+
+    def test_group_restore_continues_and_reports_after_a_failed_bind(self):
+        both = [self.target, self.peer]
+        for bad, good in (both, both[::-1]):
+            with self.subTest(bad=bad):
+                result, report, unloads, _ = self.run_restore(
+                    "nvidia_rs", "nvidia_rs", bdfs=both, fail={("nvidia", "bind", bad)})
+                self.assertEqual((result, unloads), (1, 1))
+                self.assertIn(bad, report["error"])
+                self.assertIn("No such device", report["restored_each"][bad]["error"])
+                self.assertEqual(report["bindings_final"], {bad: None, good: "nvidia"})
+
+    def test_group_restore_binds_nothing_while_a_member_stays_on_nvidia_rs(self):
+        both = [self.target, self.peer]
+        result, report, unloads, binds = self.run_restore(
+            "nvidia_rs", "nvidia_rs", bdfs=both, fail={("nvidia_rs", "unbind", self.peer)})
+        self.assertEqual((result, unloads, binds), (1, 0, 0))
+        self.assertEqual(report["group_unbound"], [self.target])
+        self.assertIn("still loaded", report["error"])
+        self.assertEqual(report["bindings_final"], {self.target: None, self.peer: "nvidia_rs"})
+
+    def test_group_restore_tries_a_failed_unload_once_and_binds_nothing(self):
+        both = [self.target, self.peer]
+        result, report, unloads, binds = self.run_restore(
+            "nvidia_rs", "nvidia_rs", bdfs=both, pin_survives_unbind=True)
+        self.assertEqual((result, unloads, binds), (1, 1, 0))
+        self.assertIn("still loaded", report["error"])
+        self.assertEqual(report["bindings_final"], {bdf: None for bdf in both})
 
     def test_only_restore_takes_several_gpus(self):
         with (mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
