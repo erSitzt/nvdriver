@@ -5303,6 +5303,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 )
             {
                 let mut probed = crate::devinit_bringup::maxwell1_probe_bit_i(&mut guard);
+                if matches!(probed, Ok(true))
+                    && profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107
+                {
+                    probed =
+                        crate::devinit_bringup::gm107_big_pages_128k(&mut guard).map(|()| true);
+                }
                 let level = unsafe { nv_rs_m10_p0_boost() };
                 if matches!(probed, Ok(true)) && level != 0 {
                     probed =
