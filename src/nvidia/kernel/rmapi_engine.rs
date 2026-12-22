@@ -34379,7 +34379,7 @@ mod tests {
             eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm200);
             eng.vram_floor = 0x1000_0000;
             eng.vram_cursor = 0x1040_0000;
-            let (pde3, _, lt) = crate::rmapi_node::uvm_hw_create_vas(GPU_ID).unwrap();
+            let (pde3, _, lt) = crate::rmapi_node::uvm_hw_create_vas(GPU_ID).unwrap().unwrap();
             (pde3, lt)
         };
         let vas = fixture.create_vas(pdb1, pdb1);
