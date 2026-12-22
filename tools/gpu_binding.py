@@ -194,7 +194,8 @@ def restore_group(bdfs, report):
 
 def restore(bdf, report):
     check_no_d_state()
-    steps = []
+    # Shared with the report, so every failure below keeps the steps done so far.
+    steps = report["restore_steps"] = []
     before = functions()
     if bdf not in before:
         raise SystemExit(f"{bdf} is not an inventoried NVIDIA display function")
@@ -219,20 +220,17 @@ def restore(bdf, report):
                 try:
                     write(ORIGINAL.parent / "nvidia_rs" / "unbind", bdf)
                 except OSError as error:
-                    report["restore_steps"] = steps
                     raise SystemExit(f"could not unbind {bdf} from nvidia_rs: {error}") from error
                 steps.append("unbound from nvidia_rs")
             result = subprocess.run(["rmmod", "nvidia_rs"], capture_output=True, text=True, timeout=120)
             steps.append({"rmmod_nvidia_rs": result.returncode, "stderr": result.stderr.strip()})
             if result.returncode != 0:
-                report["restore_steps"] = steps
                 # After the unbind above the GPU is no longer with nvidia_rs: say where it is now.
                 now = functions().get(bdf)
                 where = f"bound to {now}" if now else "unbound"
                 raise SystemExit(f"could not unload nvidia_rs; {bdf} is {where}")
     current_bindings = functions()
     if bdf not in current_bindings or current_bindings[bdf] not in (None, "nvidia"):
-        report["restore_steps"] = steps
         raise SystemExit(f"{bdf} is no longer available for restore: {current_bindings.get(bdf)}")
     override = DEVICES / bdf / "driver_override"
     if override.exists() and override.read_text().strip() not in ("", "(null)"):
@@ -248,6 +246,7 @@ def restore(bdf, report):
             break
         time.sleep(1)
     after = functions()
+    del report["restore_steps"]
     report["restored"] = {"steps": steps, "bindings": after, "device": row,
                           "all_original": all(driver == "nvidia" for driver in after.values())}
     if after.get(bdf) != "nvidia" or row is None:

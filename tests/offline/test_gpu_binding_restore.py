@@ -227,6 +227,7 @@ class RestoreTargetTests(unittest.TestCase):
             "nvidia_rs", "nvidia_rs", bdfs=both, rmmod_timeout=True)
         self.assertEqual((result, unloads, binds), (1, 1, 0))
         self.assertIn("timed out", report["restored_each"][self.peer]["error"])
+        self.assertEqual(report["restored_each"][self.peer]["restore_steps"], ["unbound from nvidia_rs"])
         self.assertIn("still loaded", report["error"])
 
     def test_only_restore_takes_several_gpus(self):
