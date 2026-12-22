@@ -161,14 +161,14 @@ fn other_boards_and_unknown_states_are_left_alone() {
     let mut die = Die::new(&ENTRY_POST);
     for (device, subsystem) in [(0x1380, BOARD), (DEVICE, 0x1161_10de)] {
         assert_eq!(
-            raise(&mut die, device, subsystem, &[]),
+            raise(&mut die, device, subsystem, &[], Core::Base),
             Err(Error::UnsupportedBoard)
         );
     }
     for &(reg, value) in ENTRY.iter().chain(&ENTRY_POST[1..]) {
         let mut die = Die::new(&ENTRY_POST);
         die.regs.insert(reg, value ^ 4);
-        let result = raise(&mut die, DEVICE, BOARD, &[]);
+        let result = raise(&mut die, DEVICE, BOARD, &[], Core::Base);
         assert_eq!(
             result,
             Err(Error::EntryState {
@@ -178,11 +178,14 @@ fn other_boards_and_unknown_states_are_left_alone() {
         );
         assert!(die.writes.is_empty());
     }
-    assert_eq!(raise(&mut die, DEVICE, BOARD, &[]), Err(Error::Vbios));
+    assert_eq!(
+        raise(&mut die, DEVICE, BOARD, &[], Core::Base),
+        Err(Error::Vbios)
+    );
     assert!(die.writes.is_empty());
     die.regs.insert(MEM_SEL, MEM_SEL_P0);
     assert_eq!(
-        raise(&mut die, DEVICE, BOARD, &[]),
+        raise(&mut die, DEVICE, BOARD, &[], Core::Base),
         Ok(Outcome::AlreadyRaised)
     );
     assert!(die.writes.is_empty());
@@ -198,12 +201,20 @@ fn rom() -> Option<Vec<u8>> {
 #[test]
 fn both_entry_states_reach_p0() {
     let Some(rom) = rom() else { return };
-    for (entry, name) in [(&ENTRY_POST, "post"), (&ENTRY_STOCK, "stock")] {
+    for (entry, name, core, duty, graphics) in [
+        (&ENTRY_POST, "post", Core::Base, 0x48, 0x0001_2908),
+        (&ENTRY_STOCK, "stock", Core::Base, 0x48, 0x0001_2908),
+        (&ENTRY_POST, "post2", Core::Load, 0x57, 0x0001_2c08),
+        (&ENTRY_STOCK, "stock2", Core::Load, 0x57, 0x0001_2c08),
+    ] {
         let mut die = Die::new(entry);
-        assert_eq!(raise(&mut die, DEVICE, BOARD, &rom), Ok(Outcome::Raised));
+        assert_eq!(
+            raise(&mut die, DEVICE, BOARD, &rom, core),
+            Ok(Outcome::Raised)
+        );
         for (reg, value) in [
-            (0x02_0344, 0x48),
-            (0x13_7004, 0x0001_2908),
+            (0x02_0344, duty),
+            (0x13_7004, graphics),
             (0x13_7044, 0x0001_441d),
             (0x13_7100, 5),
             (0x13_717c, 0x6000_0103),
@@ -233,7 +244,10 @@ fn a_pause_that_never_ends_stops_all_access() {
     for step in [1, 2] {
         let mut die = Die::new(&ENTRY_POST);
         die.hang_at = Some(step);
-        assert_eq!(raise(&mut die, DEVICE, BOARD, &rom), Err(Error::Lost));
+        assert_eq!(
+            raise(&mut die, DEVICE, BOARD, &rom, Core::Base),
+            Err(Error::Lost)
+        );
         assert_eq!(die.touched_after_loss, 1, "only the check itself");
     }
 }
@@ -244,11 +258,19 @@ fn a_timed_out_link_training_is_an_error() {
     let mut die = Die::new(&ENTRY_POST);
     die.pause_ns = 1_062_784;
     assert_eq!(
-        raise(&mut die, DEVICE, BOARD, &rom),
+        raise(&mut die, DEVICE, BOARD, &rom, Core::Base),
         Err(Error::Incomplete(1_062_784))
     );
     assert!(
         die.writes.iter().all(|write| write.0 != 0x02_0344),
         "voltage untouched"
     );
+}
+
+#[test]
+fn only_the_two_levels_ask_for_a_switch() {
+    assert_eq!(Core::from_level(0), None);
+    assert_eq!(Core::from_level(1), Some(Core::Base));
+    assert_eq!(Core::from_level(2), Some(Core::Load));
+    assert_eq!(Core::from_level(3), None);
 }

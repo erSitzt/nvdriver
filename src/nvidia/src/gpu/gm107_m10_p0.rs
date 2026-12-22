@@ -498,9 +498,10 @@ fn ram_prog(io: &mut impl Io, high: bool) -> Result<(), i32> {
 }
 
 /// `gk104_clk_prog` with nouveau's values for 1037 MHz, after the voltage for them.
-fn core_clocks(io: &mut impl Io) -> Result<(), Error> {
+fn core_clocks(io: &mut impl Io, core: Core) -> Result<(), Error> {
+    let (duty, graphics) = core.point();
     io.write32(0x02_0340, 0x60)?;
-    io.write32(0x02_0344, 0x8000_0048)?;
+    io.write32(0x02_0344, 1 << 31 | duty)?;
     if !poll(io, 0x02_0344, 1 << 31, 0, 50_000)? {
         return Err(Error::Incomplete(0x02_0344));
     }
@@ -517,7 +518,7 @@ fn core_clocks(io: &mut impl Io) -> Result<(), Error> {
         mask(io, 0x13_7160 + 4 * index, 0x100, 0)?;
     }
     for &(pll, coefficients) in &[
-        (0x13_7000, 0x0001_2908),
+        (0x13_7000, graphics),
         (0x13_7020, 0),
         (0x13_7040, 0x0001_441d),
         (0x13_70e0, 0x0001_2711),
@@ -549,11 +550,47 @@ fn core_clocks(io: &mut impl Io) -> Result<(), Error> {
     Ok(())
 }
 
-/// Raises memory to 2600 MHz (5200 MT/s) and the core to 1037 MHz.
+/// Fixed core clock and voltage. The adaptive range of the PLL (0x137010) stays at zero after POST,
+/// so the core runs at exactly this clock on every die.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Core {
+    /// 1037 MHz at the VBIOS voltage for it.
+    Base,
+    /// 1114 MHz. Stock 580 held 1124 to 1176 MHz on eight dies under load, with a voltage duty of
+    /// 0x53 to 0x57. This is below the lowest of those clocks, at the highest of those voltages.
+    Load,
+}
+
+impl Core {
+    pub const fn from_level(level: u32) -> Option<Self> {
+        match level {
+            1 => Some(Self::Base),
+            2 => Some(Self::Load),
+            _ => None,
+        }
+    }
+
+    /// Voltage duty (period 0x60) and PLL coefficients (202.5 MHz * N / 8).
+    const fn point(self) -> (u32, u32) {
+        match self {
+            Self::Base => (0x48, 0x0001_2908),
+            Self::Load => (0x57, 0x0001_2c08),
+        }
+    }
+}
+
+/// Raises memory to 2600 MHz (5200 MT/s) and the core to the clock of `core`.
 ///
+/// A die that is already in P0 keeps its core clock, whatever `core` asks for.
 /// There is no way back to P8 and no thermal limit in here. `subsystem` holds the subsystem
 /// device in bits 31:16 and the vendor in bits 15:0. `rom` is the first 64 KiB of the VBIOS.
-pub fn raise(io: &mut impl Io, device: u16, subsystem: u32, rom: &[u8]) -> Result<Outcome, Error> {
+pub fn raise(
+    io: &mut impl Io,
+    device: u16,
+    subsystem: u32,
+    rom: &[u8],
+    core: Core,
+) -> Result<Outcome, Error> {
     if device != 0x13bd || subsystem != BOARD || io.read32(0)? != BOOT0 {
         return Err(Error::UnsupportedBoard);
     }
@@ -589,7 +626,7 @@ pub fn raise(io: &mut impl Io, device: u16, subsystem: u32, rom: &[u8]) -> Resul
     if io.read32(MEM_SEL)? != MEM_SEL_P0 {
         return Err(Error::Incomplete(MEM_SEL));
     }
-    core_clocks(io)?;
+    core_clocks(io, core)?;
     io.write32(PMU_IRQ_DISABLE, 0x60)?;
     Ok(Outcome::Raised)
 }
