@@ -28,6 +28,7 @@ use crate::{dma::LinuxDma, firmware_pack::LoadedPack, gpu::LockedGpuRegisters};
 unsafe extern "C" {
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    fn nv_rs_os_sleep_us(microseconds: u32);
     fn nv_rs_clock_store_alloc(bytes: usize) -> *mut c_void;
     fn nv_rs_clock_store_free(pointer: *mut c_void) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
@@ -42,7 +43,24 @@ const DMA_BUF_BYTES: usize = 0x8000;
 const SCRATCH_BYTES: usize = 0x2000;
 const MAX_IMEM_WORDS: u32 = 0x4000;
 const TIMEOUT_POLLS: u64 = 1_000_000;
+const DEFAULT_PRE_COMPUTE_TIMEOUT_NS: u64 = 4_000_000_000;
 const PCI_COMMAND: u32 = 0x8_8004;
+
+/// Monotonic deadline for an RM timeout of `microseconds`; zero selects the
+/// default pre-compute Linux timeout from _nv049687.
+fn timeout_deadline(microseconds: u32) -> u64 {
+    let mut clock = crate::clock::LinuxClock;
+    let duration = if microseconds == 0 {
+        DEFAULT_PRE_COMPUTE_TIMEOUT_NS
+    } else {
+        u64::from(microseconds) * 1000 + clock.tick_resolution_ns()
+    };
+    clock.monotonic_ns().saturating_add(duration)
+}
+
+fn deadline_passed(deadline: u64) -> bool {
+    crate::clock::LinuxClock.monotonic_ns() >= deadline
+}
 
 pub(crate) struct HeapBuf {
     ptr: NonNull<u8>,
@@ -143,18 +161,11 @@ impl flcn::Io for DevinitIo<'_> {
         if !self.monotonic_timeout {
             return Ok(0);
         }
-        let mut clock = crate::clock::LinuxClock;
-        // Default pre-compute Linux timeout from _nv049687.
-        let duration = if microseconds == 0 {
-            4_000_000_000
-        } else {
-            u64::from(microseconds) * 1000 + clock.tick_resolution_ns()
-        };
-        Ok(clock.monotonic_ns().saturating_add(duration))
+        Ok(timeout_deadline(microseconds))
     }
     fn timeout_check(&mut self, token: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
         if self.monotonic_timeout {
-            return Ok(if crate::clock::LinuxClock.monotonic_ns() >= *token {
+            return Ok(if deadline_passed(*token) {
                 flcn::TIMEOUT
             } else {
                 NvStatus::OK
@@ -849,3 +860,227 @@ pub(crate) fn gp104_runtime_vram(
     }
     vbios_devinit::gp104_posted_vram_bytes(guard).map(Some).ok_or(-5)
 }
+
+#[cfg(not(nv_rs_edu_guest))]
+fn maxwell1_readiness_ok(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+    let fb = guard.read(0x0010_f20c)?;
+    let devinit = guard.read(0x0002_240c)?;
+    if devinit == u32::MAX || (devinit >> 20) == 0xbad {
+        return Err(-5);
+    }
+    let devinit_done = (devinit & 0x2) != 0;
+    let fb_valid = (fb >> 20) != 0xbad && fb != u32::MAX && fb != 0;
+    Ok(devinit_done && fb_valid)
+}
+
+/// Read the VBIOS (PROM window, else ACPI `_ROM`) and run the GM107/GM108 `BIT 'I'` cold-boot
+/// devinit when needed.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn maxwell1_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+    use core::num::NonZeroU32;
+    use nv_rs_core::gpu::{timeout, vbios_devinit::gm107_gpio as gpio};
+
+    const MAX_POST_DELAY_US: u32 = 5_000_000;
+    let previous_progress = guard.devinit_progress().get();
+    if previous_progress == DevinitProgress::LaunchIncomplete {
+        return Err(-5);
+    }
+    // Claim this GPU's POST before the first read. The claim is device state,
+    // not the register window, so it remains held while `GuardIo::delay_us`
+    // releases that window: only one entrance runs INIT_RESET and the rest of
+    // POST at a time. A read-only exit below restores the previous state so
+    // such a failure stays retryable; from the first hardware write on, the
+    // claim is the partial-POST marker and only success plus readiness clears it.
+    guard.devinit_progress().set(DevinitProgress::LaunchIncomplete);
+    match maxwell1_readiness_ok(guard) {
+        Ok(true) => {
+            guard.devinit_progress().set(previous_progress);
+            return Ok(true);
+        }
+        Ok(false) => {}
+        Err(error) => {
+            guard.devinit_progress().set(previous_progress);
+            return Err(error);
+        }
+    }
+
+    let pci = guard.pci_token();
+    let Some(mut image) = HeapBuf::alloc(0x1_0000) else {
+        guard.devinit_progress().set(previous_progress);
+        return Ok(false);
+    };
+    unsafe extern "C" {
+        fn nv_rs_rom_acpi_read(
+            pci: *mut core::ffi::c_void,
+            offset: u32,
+            bytes: u32,
+            destination: *mut core::ffi::c_void,
+            status: *mut u32,
+        ) -> i32;
+    }
+    let buf = image.as_mut_slice();
+    let mut rom_len = 0usize;
+    // A board with its own ROM (Tesla M10) answers in the PROM window. Optimus laptops have no
+    // image there and keep it in ACPI `_ROM`.
+    match guard.read(rom::PROM_BASE) {
+        Ok(first) if first & 0xffff == 0xaa55 => {
+            for (index, word) in buf.chunks_exact_mut(4).enumerate() {
+                match guard.read(rom::PROM_BASE + index as u32 * 4) {
+                    Ok(value) => {
+                        nv_rs_core::le::idx::put_u32(word, 0, value);
+                    }
+                    Err(error) => {
+                        guard.devinit_progress().set(previous_progress);
+                        return Err(error);
+                    }
+                }
+            }
+            rom_len = buf.len();
+        }
+        Ok(_) => {}
+        Err(error) => {
+            guard.devinit_progress().set(previous_progress);
+            return Err(error);
+        }
+    }
+    let acpi_pages = if rom_len == 0 { 0x1_0000usize } else { 0 };
+    for pg in (0..acpi_pages).step_by(4096) {
+        let mut st = 0xffffu32;
+        let rc = unsafe {
+            nv_rs_rom_acpi_read(
+                pci,
+                pg as u32,
+                4096,
+                buf[pg..pg + 4096].as_mut_ptr().cast(),
+                &mut st,
+            )
+        };
+        if rc != 0 || st != 0 {
+            break;
+        }
+        rom_len = pg + 4096;
+    }
+    if rom_len == 0 {
+        guard.devinit_progress().set(previous_progress);
+        return Ok(false);
+    }
+    let rom_slice = &image.as_slice()[..rom_len];
+
+    struct GuardIo<'a> {
+        guard: &'a mut LockedGpuRegisters,
+        total_delay_us: u32,
+        gpio_deadline_ns: u64,
+    }
+    impl RegisterIo for GuardIo<'_> {
+        fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+            self.guard.read32(reg)
+        }
+        fn write32(&mut self, reg: u32, value: u32) -> Result<(), NvStatus> {
+            self.guard.write32(reg, value)
+        }
+    }
+    impl gpio::Io for GuardIo<'_> {
+        fn begin_timeout(&mut self) -> Result<NonZeroU32, NvStatus> {
+            self.gpio_deadline_ns = timeout_deadline(0);
+            Ok(NonZeroU32::new(TIMEOUT_POLLS as u32).unwrap())
+        }
+        fn check_timeout(&mut self, _source_line: u32) -> Result<NvStatus, NvStatus> {
+            Ok(if deadline_passed(self.gpio_deadline_ns) {
+                timeout::EXPIRED
+            } else {
+                NvStatus::OK
+            })
+        }
+    }
+    impl nv_rs_core::gpu::maxwell1_devinit::Io for GuardIo<'_> {
+        fn read32(&mut self, reg: u32) -> Result<u32, i32> {
+            self.guard.read(reg)
+        }
+        fn write32(&mut self, reg: u32, val: u32) -> Result<(), i32> {
+            self.guard.write(reg, val)
+        }
+        fn delay_us(&mut self, us: u32) -> Result<(), i32> {
+            if us == 0 {
+                return Ok(());
+            }
+            self.check_delay_us(us)?;
+            self.total_delay_us = self.total_delay_us.saturating_add(us);
+            self.guard.release_window()?;
+            unsafe { nv_rs_os_sleep_us(us) };
+            self.guard.reacquire_window()
+        }
+        fn check_delay_us(&self, us: u32) -> Result<(), i32> {
+            if self.total_delay_us.saturating_add(us) > MAX_POST_DELAY_US {
+                Err(-110)
+            } else {
+                Ok(())
+            }
+        }
+        fn configure_gpio(&mut self, rom: &[u8], excluded: &[u8]) -> Result<(), i32> {
+            // Borrow the parsed table: moving it out of the result is a memcpy call.
+            let parsed = gpio::PrimaryGpio::parse(rom);
+            let primary = match &parsed {
+                Ok(primary) => primary,
+                Err(status) if *status == NvStatus::NOT_SUPPORTED => return Err(-95),
+                Err(_) => return Err(-22),
+            };
+            // The POST claim already marks a partial update; it is cleared
+            // only on successful POST and readiness.
+            match primary.apply_defaults(self, excluded) {
+                Ok(gpio::Outcome::Latched) => Ok(()),
+                Ok(gpio::Outcome::TriggerFailed) | Err(gpio::Error::PollLimit) => Err(-110),
+                Err(gpio::Error::InvalidArgument) => Err(-22),
+                Err(gpio::Error::Service(_)) => Err(-5),
+            }
+        }
+    }
+
+    let mut io = GuardIo {
+        guard,
+        total_delay_us: 0,
+        gpio_deadline_ns: 0,
+    };
+    let res = nv_rs_core::gpu::maxwell1_devinit::exec_post(rom_slice, &mut io);
+    let code = match res {
+        Ok(steps) => steps as u32,
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::UnknownOpcode { opcode, offset }) => {
+            0x8000_0000 | (u32::from(opcode) << 16) | u32::from(offset)
+        }
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::UnsupportedOpcode { opcode, offset }) => {
+            0xc000_0000 | (u32::from(opcode) << 16) | u32::from(offset)
+        }
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::InvalidOperand { opcode, offset }) => {
+            0xd000_0000 | (u32::from(opcode) << 16) | u32::from(offset)
+        }
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::Truncated(off)) => {
+            0x9000_0000 | u32::from(off)
+        }
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::DepthExceeded(off)) => {
+            0xa000_0000 | u32::from(off)
+        }
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::MissingBitI) => 0xb000_0000,
+        Err(nv_rs_core::gpu::maxwell1_devinit::ExecError::Io(err)) => {
+            0xe000_0000 | ((err as u32) & 0x0fff_ffff)
+        }
+    };
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4d31_0000, code);
+        nv_rs_bringup_note(
+            pci,
+            0x4d31_0001,
+            guard.read(0x0010_f20c).unwrap_or(0xdead_beef),
+        );
+    }
+    if res.is_err() {
+        return Ok(false);
+    }
+    let ready = maxwell1_readiness_ok(guard)?;
+    if ready && guard.devinit_progress().get() == DevinitProgress::LaunchIncomplete {
+        guard.devinit_progress().set(DevinitProgress::Idle);
+    }
+    Ok(ready)
+}
+#[cfg(test)]
+#[path = "devinit_bringup_tests.rs"]
+mod runtime_vram_tests;
