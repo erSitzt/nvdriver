@@ -911,7 +911,7 @@ pub(crate) fn gp104_runtime_vram(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn gm108_readiness_ok(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+fn maxwell1_readiness_ok(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
     let fb = guard.read(0x0010_f20c)?;
     let devinit = guard.read(0x0002_240c)?;
     if devinit == u32::MAX || (devinit >> 20) == 0xbad {
@@ -922,10 +922,11 @@ fn gm108_readiness_ok(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
     Ok(devinit_done && fb_valid)
 }
 
-/// Read ACPI `_ROM` and run `GM108` `BIT 'I'` cold-boot devinit when needed.
+/// Read the VBIOS (PROM window, else ACPI `_ROM`) and run the GM107/GM108 `BIT 'I'` cold-boot
+/// devinit when needed.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
+pub(crate) fn maxwell1_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
     use core::num::NonZeroU32;
     use nv_rs_core::gpu::{timeout, vbios_devinit::gm107_gpio as gpio};
 
@@ -941,7 +942,7 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
     // such a failure stays retryable; from the first hardware write on, the
     // claim is the partial-POST marker and only success plus readiness clears it.
     guard.devinit_progress().set(DevinitProgress::LaunchIncomplete);
-    match gm108_readiness_ok(guard) {
+    match maxwell1_readiness_ok(guard) {
         Ok(true) => {
             guard.devinit_progress().set(previous_progress);
             return Ok(true);
@@ -954,7 +955,7 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
     }
 
     let pci = guard.pci_token();
-    let Some(mut rom) = HeapBuf::alloc(0x1_0000) else {
+    let Some(mut image) = HeapBuf::alloc(0x1_0000) else {
         guard.devinit_progress().set(previous_progress);
         return Ok(false);
     };
@@ -967,9 +968,31 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
             status: *mut u32,
         ) -> i32;
     }
-    let buf = rom.as_mut_slice();
+    let buf = image.as_mut_slice();
     let mut rom_len = 0usize;
-    for pg in (0..0x1_0000usize).step_by(4096) {
+    // A board with its own ROM (Tesla M10) answers in the PROM window. Optimus laptops have no
+    // image there and keep it in ACPI `_ROM`.
+    match guard.read(rom::PROM_BASE) {
+        Ok(first) if first & 0xffff == 0xaa55 => {
+            for (index, word) in buf.chunks_exact_mut(4).enumerate() {
+                match guard.read(rom::PROM_BASE + index as u32 * 4) {
+                    Ok(value) => nv_rs_core::le::idx::put_u32(word, 0, value),
+                    Err(error) => {
+                        guard.devinit_progress().set(previous_progress);
+                        return Err(error);
+                    }
+                }
+            }
+            rom_len = buf.len();
+        }
+        Ok(_) => {}
+        Err(error) => {
+            guard.devinit_progress().set(previous_progress);
+            return Err(error);
+        }
+    }
+    let acpi_pages = if rom_len == 0 { 0x1_0000usize } else { 0 };
+    for pg in (0..acpi_pages).step_by(4096) {
         let mut st = 0xffffu32;
         let rc = unsafe {
             nv_rs_rom_acpi_read(
@@ -989,7 +1012,7 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
         guard.devinit_progress().set(previous_progress);
         return Ok(false);
     }
-    let rom_slice = &rom.as_slice()[..rom_len];
+    let rom_slice = &image.as_slice()[..rom_len];
 
     struct GuardIo<'a> {
         guard: &'a mut LockedGpuRegisters,
@@ -1099,7 +1122,7 @@ pub(crate) fn gm108_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<bool, 
     if res.is_err() {
         return Ok(false);
     }
-    let ready = gm108_readiness_ok(guard)?;
+    let ready = maxwell1_readiness_ok(guard)?;
     if ready && guard.devinit_progress().get() == DevinitProgress::LaunchIncomplete {
         guard.devinit_progress().set(DevinitProgress::Idle);
     }
