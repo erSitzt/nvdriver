@@ -2232,14 +2232,21 @@ pub(crate) fn maxwell1_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<boo
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_M10_P0: u32 = 0x4d31_0010;
 
-/// Tesla M10, `m10_p0_boost=1`: raises the clocks before any engine runs.
+/// Tesla M10, `m10_p0_boost=1` or `2`: raises the clocks before any engine runs.
 ///
 /// Refusals keep the boot clocks and are not an error. After a failed switch the die needs a bus
 /// reset, so the POST claim stays as the partial-POST marker and bring-up stops.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn m10_raise_p0(guard: &mut LockedGpuRegisters, device: u16) -> Result<(), i32> {
-    use nv_rs_core::gpu::gm107_m10_p0::{self, Error, Outcome};
+pub(crate) fn m10_raise_p0(
+    guard: &mut LockedGpuRegisters,
+    device: u16,
+    level: u32,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::gm107_m10_p0::{self, Core, Error, Outcome};
+    let Some(core) = Core::from_level(level) else {
+        return Ok(());
+    };
     /// Keeps the register window for the whole switch: nobody else may read BAR0 while MEMX has
     /// the framebuffer paused.
     struct Window<'a>(&'a mut LockedGpuRegisters);
@@ -2268,7 +2275,13 @@ pub(crate) fn m10_raise_p0(guard: &mut LockedGpuRegisters, device: u16) -> Resul
     guard
         .devinit_progress()
         .set(DevinitProgress::LaunchIncomplete);
-    let result = gm107_m10_p0::raise(&mut Window(guard), device, subsystem, image.as_slice());
+    let result = gm107_m10_p0::raise(
+        &mut Window(guard),
+        device,
+        subsystem,
+        image.as_slice(),
+        core,
+    );
     let (code, detail) = match result {
         Ok(Outcome::Raised) => (0, 0),
         Ok(Outcome::AlreadyRaised) => (1, 0),
