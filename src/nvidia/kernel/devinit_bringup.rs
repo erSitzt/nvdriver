@@ -1081,6 +1081,22 @@ pub(crate) fn maxwell1_probe_bit_i(guard: &mut LockedGpuRegisters) -> Result<boo
     }
     Ok(ready)
 }
+/// GM107: 128 KiB big pages, as stock sets them. The VBIOS leaves 64 KiB (`0x100c80` bit 0 set), which
+/// costs 13 % of the memory read rate of a kernel on a Tesla M10. The page tables follow this bit, so
+/// it has to be set before the first one is built.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn gm107_big_pages_128k(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    const MMU_CONTROL: u32 = 0x10_0c80;
+    let value = guard.read(MMU_CONTROL)?;
+    if value & 1 != 0 {
+        guard.write(MMU_CONTROL, value & !1)?;
+        if guard.read(MMU_CONTROL)? & 1 != 0 {
+            return Err(-5);
+        }
+    }
+    Ok(())
+}
+
 /// Progress of the opt-in P0 switch: outcome, then detail.
 #[cfg(not(nv_rs_edu_guest))]
 const NOTE_M10_P0: u32 = 0x4d31_0010;
