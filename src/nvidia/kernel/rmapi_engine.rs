@@ -954,6 +954,8 @@ const RUNLIST_SUBMIT_REG: u64 = 0x2274;
 const SCHED_DISABLE_REG: u64 = 0x2630;
 const TSG_PREEMPT_REG: u64 = 0x2634;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
+/// Polls of one microsecond plus one register read each, about 1.7 s.
+const MAXWELL_PREEMPT_POLLS: u32 = 1_000_000;
 const MAX_RUNLISTS: usize = 16;
 const RUNLIST_BYTES: u64 = 0x2_0000;
 
@@ -6106,6 +6108,11 @@ impl Engine for LiveEngine {
         }
         self.wr32(TSG_PREEMPT_REG, 0x0100_0000 | (group & 0xfff));
         if wait {
+            // Maxwell stops a compute group at wait-for-idle only: the running grid has to end
+            // first, and one took 175 ms on a Tesla M10. The caller releases the group's
+            // memory next, so giving up after the default 50 ms leaves the GPU reading it.
+            let timeout_us = timeout_us
+                .or_else(|| self.arch_mode.is_maxwell().then_some(MAXWELL_PREEMPT_POLLS));
             let st = preempt_wait_loop(
                 timeout_us,
                 || self.rd32(TSG_PREEMPT_REG),
