@@ -5107,9 +5107,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
             .map_or((false, false), |f| (f.ecc_enabled, f.is_gp100()));
         let retired_pages =
             apply_live_inforom_retired_pages(node, gpu_id, legacy_ecc_enabled, pci, is_gp100);
-        let mut has_pascal_userd_bar1 = (&*ptr::addr_of!(LIVE_ENGINES))
+        let mut pascal_userd_va_base = (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
-            .is_some_and(|engine| engine.has_pascal_userd_bar1());
+            .and_then(|engine| {
+                engine
+                    .has_pascal_userd_bar1()
+                    .then(|| engine.pascal_userd_va_base())
+            });
         if retired_pages.is_ok()
             && let Some(facts) = node.gpus.facts_mut(gpu_id)
         {
@@ -5160,7 +5164,9 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 {
                     let res = engine.init_maxwell_userd_bar1();
                     if res.is_ok() {
-                        has_pascal_userd_bar1 = engine.has_pascal_userd_bar1();
+                        pascal_userd_va_base = engine
+                            .has_pascal_userd_bar1()
+                            .then(|| engine.pascal_userd_va_base());
                     }
                     res
                 } else {
@@ -5195,7 +5201,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             (legacy_pma_base, legacy_pma_limit),
         );
         crate::modeset_ffi::register_live_gpu(gpu_id);
-        if has_pascal_userd_bar1 {
+        if let Some(va_base) = pascal_userd_va_base {
+            unsafe extern "C" {
+                fn nv_rs_rmapi_runtime_userd_set_base(gpu_id: u32, va_base: u64);
+            }
+            nv_rs_rmapi_runtime_userd_set_base(gpu_id, va_base);
             nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
         }
     }
