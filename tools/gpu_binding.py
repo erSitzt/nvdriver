@@ -4,6 +4,7 @@
   status                 record every NVIDIA display function and its driver
   release <bdf>          unbind an idle GPU from the original `nvidia` driver
   restore <bdf>          rebind to `nvidia`, unloading nvidia_rs only if no peers use it
+  restore <bdf> <bdf>..  rebind GPUs that share nvidia_rs: unbind all, unload once, rebind each
   cycle <bdf>            release then restore, as a recovery rehearsal
 
 `release` refuses a GPU that has compute processes or allocated memory, and
@@ -146,6 +147,45 @@ def release(bdf, report):
         raise SystemExit(f"unexpected bindings after release: {after}")
 
 
+def restore_group(bdfs, report):
+    """Restore several GPUs that share nvidia_rs: unbind all of them, unload once, rebind each.
+
+    Refuses, before touching anything, when a GPU outside the list still uses nvidia_rs."""
+    check_no_d_state()
+    before = functions()
+    for bdf in bdfs:
+        if before.get(bdf, "missing") not in (None, "nvidia", "nvidia_rs"):
+            raise SystemExit(f"{bdf} is bound to {before.get(bdf, 'missing')}; nothing was changed")
+    replacement = ORIGINAL.parent / "nvidia_rs"
+    if REPLACEMENT.exists():
+        try:
+            bound = sorted(dev.name for dev in replacement.iterdir() if BDF_RE.fullmatch(dev.name))
+        except OSError as error:
+            raise SystemExit(f"cannot inspect nvidia_rs bindings: {error}") from error
+        peers = [name for name in bound if name not in bdfs]
+        if peers:
+            raise SystemExit(f"cannot unload nvidia_rs; also bound to {', '.join(peers)}")
+        # Leave the last one bound: restore() unbinds it, unloads the module and rebinds it.
+        for name in bound[:-1]:
+            try:
+                write(replacement / "unbind", name)
+            except OSError as error:
+                raise SystemExit(f"could not unbind {name} from nvidia_rs: {error}") from error
+        report["group_unbound"] = bound[:-1]
+        bdfs = bound[-1:] + [name for name in bdfs if name not in bound[-1:]]
+    report["restored_each"] = {}
+    failures = []
+    for bdf in bdfs:
+        part = report["restored_each"][bdf] = {}
+        try:
+            restore(bdf, part)
+        except SystemExit as error:
+            part["error"] = str(error)
+            failures.append(f"{bdf}: {error}")
+    if failures:
+        raise SystemExit("; ".join(failures))
+
+
 def restore(bdf, report):
     check_no_d_state()
     steps = []
@@ -211,7 +251,8 @@ def restore(bdf, report):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("action", choices=("status", "release", "restore", "cycle"))
-    parser.add_argument("bdf", nargs="?")
+    parser.add_argument("bdf", nargs="*",
+                        help="one GPU; restore also takes several that share nvidia_rs")
     parser.add_argument("--report")
     arguments = parser.parse_args(argv)
     report = {"action": arguments.action, "kernel": os.uname().release,
@@ -221,16 +262,24 @@ def main(argv=None):
     else:
         if os.geteuid() != 0:
             raise SystemExit("run with sudo")
-        if not arguments.bdf or not re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]",
-                                                 arguments.bdf):
+        if not arguments.bdf or not all(
+                re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", bdf)
+                for bdf in arguments.bdf):
             parser.error("a lowercase domain:bus:device.function is required")
-        report["bdf"] = arguments.bdf
+        if len(arguments.bdf) > 1 and arguments.action != "restore":
+            parser.error("only restore takes more than one GPU")
+        if len(set(arguments.bdf)) != len(arguments.bdf):
+            parser.error("each GPU may be given once")
+        bdf = arguments.bdf[0]
+        report["bdf"] = bdf if len(arguments.bdf) == 1 else arguments.bdf
         failure = None
         try:
             if arguments.action in ("release", "cycle"):
-                release(arguments.bdf, report)
-            if arguments.action in ("restore", "cycle"):
-                restore(arguments.bdf, report)
+                release(bdf, report)
+            if len(arguments.bdf) > 1:
+                restore_group(arguments.bdf, report)
+            elif arguments.action in ("restore", "cycle"):
+                restore(bdf, report)
         except SystemExit as error:
             failure = str(error)
         report["error"] = failure
