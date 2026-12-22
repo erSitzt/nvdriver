@@ -2146,23 +2146,20 @@ pub mod pre_gsp_boot {
             {
                 return false;
             }
-            // Flush the reset write, verifying bit 12 actually cleared when the read succeeds.
-            // Fall back to the previously read `pmc` value if the flush read fails transiently
-            // so PGRAPH is not left disabled.
-            let mut reset_ignored = false;
-            let reenable = match io.read32(NV_PMC_ENABLE) {
-                Ok(off) if bar0_valid(off) => {
-                    if (off & NV_PMC_ENABLE_PGRAPH) != 0 {
-                        reset_ignored = true;
-                    }
-                    off | NV_PMC_ENABLE_PGRAPH
-                }
-                _ => pmc | NV_PMC_ENABLE_PGRAPH,
-            };
-            if io.write32(NV_PMC_ENABLE, reenable).is_err() {
-                return false;
+            // Flush the reset write and confirm bit 12 cleared, retrying one transiently failed
+            // read. If it is still unconfirmed, re-enable PGRAPH from the prior `pmc` so it is
+            // not left disabled, but do not report the Falcons as stopped.
+            let mut flushed = io.read32(NV_PMC_ENABLE);
+            if !matches!(flushed, Ok(off) if bar0_valid(off)) {
+                flushed = io.read32(NV_PMC_ENABLE);
             }
-            if reset_ignored {
+            let (reenable, reset_confirmed) = match flushed {
+                Ok(off) if bar0_valid(off) => {
+                    (off | NV_PMC_ENABLE_PGRAPH, off & NV_PMC_ENABLE_PGRAPH == 0)
+                }
+                _ => (pmc | NV_PMC_ENABLE_PGRAPH, false),
+            };
+            if io.write32(NV_PMC_ENABLE, reenable).is_err() || !reset_confirmed {
                 return false;
             }
         }
@@ -5025,6 +5022,28 @@ mod tests {
             )
         };
         assert_eq!(fallback, Ok(0));
+
+        // The PGRAPH clear is ignored and the flush read (index 1, after the entry read) fails
+        // once: the retry sees bit 12 still set, so unload must not report the Falcons stopped.
+        // With the clear working, the same one-shot failure is confirmed by the retry.
+        for (ignore_pgraph_disable, stopped) in [(true, false), (false, true)] {
+            let mut io = MockGm107FecsBar0::new();
+            assert!(pre_gsp_boot::boot_gm107_fecs_gpccs(
+                chip::ChipId::Gm107,
+                &imgs,
+                &mut io,
+                &mut |_| {},
+            )
+            .is_ok());
+            io.ignore_pgraph_disable = ignore_pgraph_disable;
+            io.fail_read_once = Some((pre_gsp_boot::NV_PMC_ENABLE, 1));
+            assert_eq!(
+                pre_gsp_boot::unload_gm107_fecs_gpccs(chip::ChipId::Gm107, &mut io, &mut |_| {}),
+                stopped
+            );
+            assert_eq!(!io.fecs_running && !io.gpccs_running, stopped);
+            assert_ne!(io.pmc & pre_gsp_boot::NV_PMC_ENABLE_PGRAPH, 0);
+        }
 
         // BusLost during unload returns false.
         io.force_bus_lost_on = Some(pre_gsp_boot::NV_PMC_ENABLE);
