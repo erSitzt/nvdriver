@@ -499,7 +499,7 @@ fn ram_prog(io: &mut impl Io, high: bool) -> Result<(), i32> {
 
 /// `gk104_clk_prog` with nouveau's values for 1037 MHz, after the voltage for them.
 fn core_clocks(io: &mut impl Io, core: Core) -> Result<(), Error> {
-    let (duty, graphics) = core.point();
+    let (duty, graphics, hub07, hub06) = core.point();
     io.write32(0x02_0340, 0x60)?;
     io.write32(0x02_0344, 1 << 31 | duty)?;
     if !poll(io, 0x02_0344, 1 << 31, 0, 50_000)? {
@@ -520,8 +520,8 @@ fn core_clocks(io: &mut impl Io, core: Core) -> Result<(), Error> {
     for &(pll, coefficients) in &[
         (0x13_7000, graphics),
         (0x13_7020, 0),
-        (0x13_7040, 0x0001_441d),
-        (0x13_70e0, 0x0001_2711),
+        (0x13_7040, hub07),
+        (0x13_70e0, hub06),
     ] {
         mask(io, pll, 4, 0)?;
         mask(io, pll, 1, 0)?;
@@ -570,11 +570,12 @@ impl Core {
         }
     }
 
-    /// Voltage duty (period 0x60) and PLL coefficients (202.5 MHz * N / 8).
-    const fn point(self) -> (u32, u32) {
+    /// Voltage duty (period 0x60) and the coefficients of the graphics PLL (202.5 MHz * N / M), the
+    /// HUBK07 and the HUBK06 PLL (405 MHz * N / M). The hub clocks are 92 % and 90 % of the core clock.
+    const fn point(self) -> (u32, u32, u32, u32) {
         match self {
-            Self::Base => (0x48, 0x0001_2908),
-            Self::Load => (0x57, 0x0001_2c08),
+            Self::Base => (0x48, 0x0001_2908, 0x0001_441d, 0x0001_2711),
+            Self::Load => (0x57, 0x0001_2c08, 0x0001_260f, 0x0001_3415),
         }
     }
 }
