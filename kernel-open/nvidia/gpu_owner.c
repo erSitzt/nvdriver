@@ -394,11 +394,11 @@ bool nv_rs_m10_p0_boost(void) { return m10_p0_boost; }
 
 static unsigned int force_pcie_gen = 0;
 module_param(force_pcie_gen, uint, 0644);
-MODULE_PARM_DESC(force_pcie_gen, "Opt-in PCIe link-speed override (0=untouched default, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s for CMP/P10x/legacy hosts, #168)");
+MODULE_PARM_DESC(force_pcie_gen, "PCIe link-speed control (0=automatic legacy Maxwell/Pascal BIF training; untouched on Volta+, 1=untouched, 2=Gen2 5GT/s, 3=Gen3 8GT/s, 4=Gen4 16GT/s; #168)");
 u32 nv_rs_force_pcie_gen(void) { return READ_ONCE(force_pcie_gen); }
 static char force_pcie_gen_map[256] = "";
 module_param_string(force_pcie_gen_map, force_pcie_gen_map, sizeof(force_pcie_gen_map), 0644);
-MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=3' (0 disables on that BDF, #168)");
+MODULE_PARM_DESC(force_pcie_gen_map, "Optional per-PCI-BDF PCIe link-speed overrides, e.g. '0000:01:00.0=2,02:00.0=3' (0 or 1 leaves that BDF untouched, #168)");
 size_t nv_rs_force_pcie_gen_map_copy(u8 *out, size_t cap)
 {
     size_t n, i;

@@ -520,8 +520,11 @@ fn start_with_descriptor<S: Io>(
     // (_nv028810rm): the DMEM size of Falcon+198 less interface +28.
     let dmem = wpr_blob::dmem_bytes(io.read32(base.wrapping_add(HWCFG))?);
     // Byte by byte: the kernel build may not call the compiler's copy routine.
-    let mut descriptor: [u8; BOOT_DESCRIPTOR_BYTES] =
-        core::array::from_fn(|index| core::hint::black_box(boot.descriptor[index]));
+    // Filled in place: an array returned by `from_fn` may be moved with that routine.
+    let mut descriptor = [0u8; BOOT_DESCRIPTOR_BYTES];
+    for (byte, source) in descriptor.iter_mut().zip(boot.descriptor.iter()) {
+        *byte = core::hint::black_box(*source);
+    }
     descriptor[DESCRIPTOR_ARGC..DESCRIPTOR_ARGC + 4].copy_from_slice(&1u32.to_le_bytes());
     descriptor[DESCRIPTOR_ARGV..DESCRIPTOR_ARGV + 4]
         .copy_from_slice(&dmem.wrapping_sub(SEC2_ARGUMENT_BYTES).to_le_bytes());
