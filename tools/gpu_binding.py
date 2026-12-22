@@ -285,8 +285,8 @@ def main(argv=None):
                 restore_group(arguments.bdf, report)
             elif arguments.action in ("restore", "cycle"):
                 restore(bdf, report)
-        except SystemExit as error:
-            failure = str(error)
+        except (SystemExit, OSError, subprocess.TimeoutExpired) as error:
+            failure = str(error) or type(error).__name__
         report["error"] = failure
         report["passed"] = failure is None
         report["bindings_final"] = functions()

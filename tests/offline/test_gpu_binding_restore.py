@@ -230,6 +230,20 @@ class RestoreTargetTests(unittest.TestCase):
         self.assertEqual(report["restored_each"][self.peer]["restore_steps"], ["unbound from nvidia_rs"])
         self.assertIn("still loaded", report["error"])
 
+    def test_single_restore_reports_its_steps_after_an_unload_timeout(self):
+        result, report, unloads, binds = self.run_restore("nvidia_rs", None, rmmod_timeout=True)
+        self.assertEqual((result, unloads, binds), (1, 1, 0))
+        self.assertIn("timed out", report["error"])
+        self.assertEqual(report["restore_steps"], ["unbound from nvidia_rs"])
+
+    def test_single_restore_reports_its_steps_after_a_failed_bind(self):
+        result, report, unloads, binds = self.run_restore(
+            "nvidia_rs", None, fail={("nvidia", "bind", self.target)})
+        self.assertEqual((result, unloads), (1, 1))
+        self.assertIn("No such device", report["error"])
+        self.assertEqual(report["restore_steps"][0], "unbound from nvidia_rs")
+        self.assertEqual(report["bindings_final"][self.target], None)
+
     def test_only_restore_takes_several_gpus(self):
         with (mock.patch.object(gpu_binding.os, "geteuid", return_value=0),
               contextlib.redirect_stderr(io.StringIO())):
