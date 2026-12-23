@@ -11679,7 +11679,10 @@ impl LiveEngine {
                 self.wr32(0x40_9b00, cur_ctx & 0x7fff_ffff);
             }
             let pgraph_cleared = self.rc_clear_pgraph_exceptions();
-            let _ = self.clear_pfifo_pbdma_intrs_inner(self.arch_mode.is_pascal(), false);
+            let _ = self.clear_pfifo_pbdma_intrs_inner(
+                self.arch_mode.is_pascal() || self.arch_mode.is_maxwell(),
+                false,
+            );
             let bus_ok = self.flush_bus_checked().is_ok();
             let restored = self.restore_runlist_after_rc(0, orig_disabled);
             let preempt = self.rd32(TSG_PREEMPT_REG);
@@ -12621,11 +12624,20 @@ impl LiveEngine {
             && self.uncertain_v1_detaches.is_empty()
             && (!self.pt_quiescence_unconfirmed || (self.active && !self.pci.is_null()));
         let pbdma_clean = self.clear_pfifo_pbdma_intrs_dropping_mmu_faults();
-        let bar1_clean = match self.restore_pascal_userd_bar1() {
-            Ok(()) => true,
-            Err(error) => {
-                unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
-                false
+        // On Maxwell, keep BAR1_USERD_BASE and the retained BAR1 binding installed until
+        // channel/runlist quiescence is confirmed so unconfirmed channels do not lose USERD.
+        let bar1_clean = if self.arch_mode.is_maxwell()
+            && !quiesced
+            && self.pascal_userd_bar1.is_some()
+        {
+            false
+        } else {
+            match self.restore_pascal_userd_bar1() {
+                Ok(()) => true,
+                Err(error) => {
+                    unsafe { nv_rs_bringup_note(self.pci, 0x4c47_0076, error as u32) };
+                    false
+                }
             }
         };
         // Keep the Maxwell sysmem flush page (`NV_PFB_NISO_FLUSH_SYSMEM_ADDR` `0x100c10`)
