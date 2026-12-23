@@ -80,6 +80,53 @@ static PUBLISHED_EVO_BAR1: [PublishedEvoBar1; MAX_EVO_GPUS] = [
     PublishedEvoBar1::empty(),
 ];
 
+/// Lock-free record of `gpu_id`s whose `LiveEngine` currently retains a Maxwell
+/// `pascal_userd_bar1` (`keep_bar1_block == true`) binding. Written under
+/// `nv_rs_rmapi_lock` and read under `nv_rs_rm_api_lock` so `unregister_slot()`
+/// keeps the shared `BAR1_BLOCK` bound while engine channels remain unconfirmed.
+static ENGINE_RETAINED_BAR1_GPUS: [AtomicU32; MAX_EVO_GPUS] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+
+#[inline(never)]
+pub(crate) fn set_engine_bar1_userd_retained(gpu_id: u32, retained: bool) {
+    if gpu_id == 0 {
+        return;
+    }
+    if retained {
+        for slot in &ENGINE_RETAINED_BAR1_GPUS {
+            if slot.load(Ordering::Acquire) == gpu_id {
+                return;
+            }
+        }
+        for slot in &ENGINE_RETAINED_BAR1_GPUS {
+            if slot
+                .compare_exchange(0, gpu_id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    } else {
+        for slot in &ENGINE_RETAINED_BAR1_GPUS {
+            if slot.load(Ordering::Acquire) == gpu_id {
+                slot.store(0, Ordering::Release);
+            }
+        }
+    }
+}
+
+#[inline(never)]
+fn engine_retains_bar1_userd(gpu_id: u32) -> bool {
+    gpu_id != 0
+        && ENGINE_RETAINED_BAR1_GPUS
+            .iter()
+            .any(|slot| slot.load(Ordering::Acquire) == gpu_id)
+}
+
 #[inline(never)]
 unsafe fn publish_slot_bar1(slot: &EvoGpuSlot) {
     let base = ptr::addr_of!(EVO_SLOTS) as *const EvoGpuSlot;
@@ -1224,7 +1271,7 @@ unsafe fn unregister_slot(slot: &mut EvoGpuSlot, gpu_id: u32) {
                 }
                 if all_quiesced && slot.rt.bar1_bound {
                     slot.bar1_identity_bytes = 0;
-                    if !unbind_maxwell_bar1_checked(pci) {
+                    if engine_retains_bar1_userd(gpu_id) || !unbind_maxwell_bar1_checked(pci) {
                         all_quiesced = false;
                     }
                 }

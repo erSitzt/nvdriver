@@ -2324,6 +2324,9 @@ pub struct LiveEngine {
     /// Bounded deferred-poll retry budget for `live_pci_irq=0` (per-GPU, reset on every
     /// runtime activation, deactivation, and clean poll).
     non_irq_retry_budget: u8,
+    /// Pending `0x259c` MMU fault unit bits already scheduled for RC whose W1C clear
+    /// failed transiently; prevents duplicate RC scheduling on retry passes.
+    pending_mmu_fault_w1c: core::sync::atomic::AtomicU32,
     /// True when GM200 golden-context creation failed to confirm `GR_CUR_CTX` bit 31
     /// retirement for the scratch context; retained into rollback/deactivation until
     /// quiesced GR teardown confirms retirement.
@@ -2648,6 +2651,7 @@ impl LiveEngine {
             bound_irq_gen: 0,
             irq_ctx_slot: u8::MAX,
             non_irq_retry_budget: 4,
+            pending_mmu_fault_w1c: core::sync::atomic::AtomicU32::new(0),
             golden_scratch_unretired: false,
             golden_scratch_inst: 0,
             runtime_gen: 0,
@@ -2822,6 +2826,7 @@ impl LiveEngine {
     }
 
     pub fn clear_and_free(&mut self) {
+        self.pending_mmu_fault_w1c.store(0, Ordering::Release);
         self.unresolved_pt_detaches.clear_and_free();
         self.clear_runtime_vecs_preserving_unconfirmed(true, true, true);
         self.dyn_bar1.clear_and_free();
@@ -10356,6 +10361,7 @@ impl LiveEngine {
         self.disarm_pgraph_irq();
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.non_irq_retry_budget = 4;
+        self.pending_mmu_fault_w1c.store(0, Ordering::Release);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
@@ -10827,6 +10833,7 @@ impl LiveEngine {
             self.wr32(base + 0x148, u32::MAX);
             self.wr32(base + 0x12c, 0x000f_4240);
         }
+        crate::evo_display::set_engine_bar1_userd_retained(self.gpu_id, true);
         if self
             .pci_write32_checked(u64::from(BAR1_USERD_BASE), userd)
             .is_err()
@@ -12211,6 +12218,7 @@ impl LiveEngine {
         register_golden_scratch(self.pci, 0);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.non_irq_retry_budget = 4;
+        self.pending_mmu_fault_w1c.store(0, Ordering::Release);
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
@@ -13026,6 +13034,8 @@ impl LiveEngine {
         if !binding.keep_bar1_block {
             self.flush_pascal_bar1()?;
         } else if self.arch_mode.is_maxwell() {
+            #[cfg(not(nv_rs_edu_guest))]
+            crate::evo_display::set_engine_bar1_userd_retained(self.gpu_id, false);
             #[cfg(all(not(test), not(nv_rs_edu_guest)))]
             {
                 if unsafe { crate::evo_display::has_retained_bar1_binding(self.gpu_id) } {
@@ -13472,6 +13482,7 @@ impl LiveEngine {
         self.reset_mig_and_pmu_defaults(true);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.non_irq_retry_budget = 4;
+        self.pending_mmu_fault_w1c.store(0, Ordering::Release);
         self.used_runlists = 0;
         self.tracked_tsgs.clear_and_free();
         self.tracked_channels.clear_and_free();
@@ -14140,11 +14151,16 @@ impl LiveEngine {
             return u32::MAX;
         };
         if units == 0 {
+            self.pending_mmu_fault_w1c.store(0, Ordering::Release);
             return 0;
         }
-        let mut queued = 0u32;
+        // Units already scheduled for RC whose prior 0x259c W1C clear failed: retry
+        // only the W1C clear without scheduling duplicate RC requests.
+        let already_queued = self.pending_mmu_fault_w1c.load(Ordering::Acquire) & units;
+        let to_queue = units & !already_queued;
+        let mut newly_queued = 0u32;
         for unit in 0..32u32 {
-            if units & (1 << unit) == 0 {
+            if to_queue & (1 << unit) == 0 {
                 continue;
             }
             let base = 0x2800 + unit * 0x10;
@@ -14180,12 +14196,15 @@ impl LiveEngine {
             }
             #[cfg(nv_rs_edu_guest)]
             let _ = (inst_ptr, va_lo, va_hi, info);
-            queued |= 1 << unit;
+            newly_queued |= 1 << unit;
         }
-        if queued != 0 && self.write_pascal_register(0x259c, queued).is_err() {
+        let ack_mask = already_queued | newly_queued;
+        if ack_mask != 0 && self.write_pascal_register(0x259c, ack_mask).is_err() {
+            self.pending_mmu_fault_w1c.store(ack_mask, Ordering::Release);
             return units;
         }
-        units & !queued
+        self.pending_mmu_fault_w1c.store(0, Ordering::Release);
+        units & !ack_mask
     }
 
     /// Drops the Maxwell and Pascal MMU faults that still name `instance`, before its block can be used
@@ -17662,6 +17681,9 @@ impl LiveEnginePool {
             engine.bar1_ext_pde1 = 0;
             engine.bar1_ext_dir_end = 0;
             engine.bar1_ext_bytes = 0;
+            if engine.arch_mode.is_maxwell() {
+                crate::evo_display::set_engine_bar1_userd_retained(engine.gpu_id, false);
+            }
             engine.pascal_userd_bar1 = None;
             engine.pt_quiescence_unconfirmed = false;
             engine.golden_scratch_unretired = false;
