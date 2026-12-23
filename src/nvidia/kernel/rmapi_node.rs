@@ -5154,10 +5154,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
             total_vram,
             legacy_bar1_size,
         );
-        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
-            && crate::evo_display::has_gpu(gpu_id)
-        {
-            let userd_res = {
+        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+            if !crate::evo_display::has_bar1_slot(gpu_id) {
+                let _ = crate::evo_display::configure_maxwell_bar1_only(
+                    gpu_id,
+                    pci,
+                    legacy_boot0,
+                    total_vram,
+                    legacy_bar1_size,
+                );
+            }
+            let userd_res = if crate::evo_display::has_bar1_slot(gpu_id) {
                 let _userd_guard = RmapiNodeLockGuard::acquire();
                 if let Some(engine) =
                     (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu_id)
@@ -5172,6 +5179,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 } else {
                     Err(-19)
                 }
+            } else {
+                Err(-5)
             };
             if let Err(err) = userd_res {
                 crate::evo_display::unregister_pre_gsp_display(gpu_id);
@@ -5306,7 +5315,8 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
             crate::evo_display::unregister_pre_gsp_display(gpu_id);
-            if !retired {
+            let bar1_still_retained = crate::evo_display::has_retained_bar1_binding(gpu_id);
+            if !retired || bar1_still_retained {
                 return Err(-5);
             }
             crate::uvm_interface_ffi::reclaim_retired_engine_backings();
@@ -5336,7 +5346,10 @@ pub(crate) unsafe fn is_engine_retired(pci: *mut core::ffi::c_void) -> bool {
         let retired = !engines.has_retained_recovery(gpu_id) && engines.by_gpu(gpu_id).is_none();
         nv_rs_rmapi_node_unlock();
         nv_rs_rm_api_lock();
-        retired
+        if retired && crate::evo_display::has_retained_bar1_binding(gpu_id) {
+            crate::evo_display::unregister_pre_gsp_display(gpu_id);
+        }
+        retired && !crate::evo_display::has_retained_bar1_binding(gpu_id)
     }
 }
 

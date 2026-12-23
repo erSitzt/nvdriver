@@ -143,7 +143,7 @@ unsafe fn publish_slot_bar1(slot: &EvoGpuSlot) {
             }
             if slot.rt.bar1_bound {
                 bits |= BAR1_PUB_BOUND;
-                if slot.rt.active && slot.rt.gpu_id == gid {
+                if (slot.rt.active || slot.bar1_identity_bytes != 0) && slot.rt.gpu_id == gid {
                     bits |= BAR1_PUB_ACTIVE_BOUND;
                 }
             }
@@ -1506,6 +1506,121 @@ pub(crate) unsafe fn configure_pre_gsp_display(
     }
 }
 
+/// Binds Maxwell2 (`GM20x`) GMMU V1 BAR1 identity page tables for a headless/display-fused
+/// board without touching PDISP or publishing EVO display connectors, so `LiveEngine` can
+/// bind its BAR1 USERD pool on compute-only GM200 cards (e.g. Tesla M40) and fail activation
+/// closed if BAR1 cannot be bound.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock`, and `pci` is a live mapped PCI device token for `gpu_id`.
+#[inline(never)]
+pub(crate) unsafe fn configure_maxwell_bar1_only(
+    gpu_id: u32,
+    pci: *mut c_void,
+    boot0: u32,
+    vram_bytes: u64,
+    bar1_size: u64,
+) -> bool {
+    unsafe {
+        if pci.is_null() {
+            return false;
+        }
+        let arch = (boot0 >> 20) & 0x1ff;
+        if !(0x120..=0x12f).contains(&arch) {
+            return false;
+        }
+        let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
+            return false;
+        };
+        if slot.owner_gpu_id == Some(gpu_id) {
+            if slot.pci == pci && slot.rt.bar1_bound && slot.bar1_identity_bytes != 0 {
+                return true;
+            }
+            let old_pci = slot.pci;
+            if !old_pci.is_null() && old_pci != pci {
+                if nv_rs_pci_is_removed(old_pci) {
+                    slot.pci = ptr::null_mut();
+                    nv_rs_pci_put(old_pci);
+                } else {
+                    unregister_slot(slot, gpu_id);
+                    if slot.owner_gpu_id.is_some() {
+                        return false;
+                    }
+                }
+            } else if !old_pci.is_null()
+                && (slot.rt.active
+                    || slot.topo.initialized
+                    || slot.rt.has_any_channel()
+                    || slot.quiesce_pending
+                    || slot.rt.bar1_bound)
+            {
+                unregister_slot(slot, gpu_id);
+                if slot.owner_gpu_id.is_some() {
+                    return false;
+                }
+            }
+            if slot.owner_gpu_id == Some(gpu_id) && slot.pci.is_null() {
+                if slot.rt.bar1_bound {
+                    slot.bar1_identity_bytes = 0;
+                    publish_slot_bar1(slot);
+                    if !unbind_maxwell_bar1_checked(pci) {
+                        return false;
+                    }
+                }
+                clear_evo_disp_objects(gpu_id);
+                slot.topo.reset();
+                slot.rt.reset();
+                slot.owner_gpu_id = None;
+                slot.bar1_attempted = false;
+                slot.bar1_identity_bytes = 0;
+                slot.quiesce_pending = false;
+                publish_slot_bar1(slot);
+            }
+        }
+        if slot.pci != pci {
+            if !nv_rs_pci_get(pci) {
+                return false;
+            }
+            slot.pci = pci;
+        }
+        slot.topo.reset();
+        slot.rt.reset();
+        slot.owner_gpu_id = Some(gpu_id);
+        slot.rt.gpu_id = gpu_id;
+        slot.bar1_attempted = false;
+        slot.bar1_identity_bytes = 0;
+        publish_slot_bar1(slot);
+        setup_maxwell_bar1(
+            pci,
+            &mut slot.rt,
+            &mut slot.bar1_attempted,
+            &mut slot.bar1_identity_bytes,
+            &mut slot.bar1_big_page_shift,
+            vram_bytes,
+            bar1_size,
+            true,
+        );
+        if slot.rt.bar1_bound && slot.bar1_identity_bytes != 0 {
+            publish_slot_bar1(slot);
+            return true;
+        }
+        if !slot.rt.bar1_bound {
+            let keep_bar1_attempted = slot.bar1_attempted;
+            slot.topo.reset();
+            slot.rt.reset();
+            slot.owner_gpu_id = keep_bar1_attempted.then_some(gpu_id);
+            slot.bar1_attempted = keep_bar1_attempted;
+            slot.bar1_identity_bytes = 0;
+            slot.pci = ptr::null_mut();
+            publish_slot_bar1(slot);
+            nv_rs_pci_put(pci);
+        } else {
+            publish_slot_bar1(slot);
+        }
+        false
+    }
+}
+
 /// Clears pre-GSP display state and tears down EVO channels & BAR1 binding on unload.
 ///
 /// # Safety
@@ -1556,6 +1671,16 @@ pub(crate) unsafe fn has_gpu(gpu_id: u32) -> bool {
     unsafe {
         slot_for_gpu_mut(gpu_id)
             .is_some_and(|s| (s.topo.initialized || s.rt.active) && !s.pci.is_null())
+    }
+}
+
+/// Returns true if `gpu_id` has a live Maxwell BAR1 identity slot (either display-backed or
+/// BAR1-only on display-fused boards). Caller holds `nv_rs_rm_api_lock`.
+#[inline]
+pub(crate) unsafe fn has_bar1_slot(gpu_id: u32) -> bool {
+    unsafe {
+        slot_for_gpu_mut(gpu_id)
+            .is_some_and(|s| s.rt.bar1_bound && s.bar1_identity_bytes != 0 && !s.pci.is_null())
     }
 }
 
