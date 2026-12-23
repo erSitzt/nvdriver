@@ -3351,10 +3351,9 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		} else {
 			rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
 			if (rc == 0) {
-				if (kms_is_evo(dev) || dev->caps.display_present) {
-					/* Registered physical display GPU failed to open in RM:
-					 * propagate the startup failure instead of publishing an
-					 * uninitialized display device with no RM session. */
+				if (kms_is_evo(dev)) {
+					/* Registered EVO GPU failed to open in RM: enforce the
+					 * EVO session gate by propagating the open error. */
 					ida_destroy(&dev->fb_slot_ida);
 					mutex_destroy(&dev->scanout_bind_lock);
 					mutex_destroy(&dev->commit_lock);
