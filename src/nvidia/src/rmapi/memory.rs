@@ -10660,10 +10660,15 @@ mod tests {
             params.size = 0x0040_0000;
             params.kind = 1; // NVOS32_TYPE_DEPTH
             params.attr = attr;
+            let arch = if turing_plus {
+                PteArch::TuringPlus
+            } else {
+                PteArch::Gm200ToVolta
+            };
             resources_for_arch(
                 &mut params,
                 space,
-                turing_plus,
+                arch,
                 PageGeometry::V2_DEFAULT,
                 space == Space::System,
             )
