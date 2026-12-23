@@ -100,7 +100,14 @@ const SCRIPT_QUIET_US: u32 = 10_000;
 const SCRIPT_MAX_NS: u32 = 500_000;
 
 /// Entry values that both states share.
-const ENTRY: [(u32, u32); 40] = [
+///
+/// The first three are the thermal events that the VBIOS arms: the enable mask, shutdown at 96 C
+/// and slowdown at 91 C. The hardware handles them without a driver. With the slowdown threshold
+/// below the die temperature, a kernel took twice as long on a die at 1114 MHz.
+const ENTRY: [(u32, u32); 43] = [
+    (0x02_0798, 0x0000_026a),
+    (0x02_070c, 0x0000_1e60),
+    (0x02_0718, 0x0000_025b),
     (0x13_73f0, 0x0000_0001),
     (0x13_73ec, 0x0001_0000),
     (0x13_2020, 0x2003_0001),
@@ -583,8 +590,9 @@ impl Core {
 /// Raises memory to 2600 MHz (5200 MT/s) and the core to the clock of `core`.
 ///
 /// A die that is already in P0 keeps its core clock, whatever `core` asks for.
-/// There is no way back to P8 and no thermal limit in here. `subsystem` holds the subsystem
-/// device in bits 31:16 and the vendor in bits 15:0. `rom` is the first 64 KiB of the VBIOS.
+/// There is no way back to P8. The only thermal limits are the hardware ones in [`ENTRY`].
+/// `subsystem` holds the subsystem device in bits 31:16 and the vendor in bits 15:0. `rom` is the
+/// first 64 KiB of the VBIOS.
 pub fn raise(
     io: &mut impl Io,
     device: u16,

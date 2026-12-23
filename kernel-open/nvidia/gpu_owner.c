@@ -388,7 +388,7 @@ void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 }
 static uint m10_p0_boost;
 module_param(m10_p0_boost, uint, 0444);
-MODULE_PARM_DESC(m10_p0_boost, "Opt-in P0 clocks (memory 2600 MHz, core 1: 1037 MHz, 2: 1114 MHz at a higher voltage) on the Tesla M10 (10de:13bd) only, set once before the engines start. No way back without a bus reset and no thermal limit. (default: 0)");
+MODULE_PARM_DESC(m10_p0_boost, "Opt-in P0 clocks (memory 2600 MHz, core 1: 1037 MHz, 2: 1114 MHz at a higher voltage) on the Tesla M10 (10de:13bd) only, set once before the engines start. No way back without a bus reset. The only thermal limit is the hardware slowdown at 91 C. (default: 0)");
 u32 nv_rs_m10_p0_boost(void);
 u32 nv_rs_m10_p0_boost(void) { return m10_p0_boost; }
 
