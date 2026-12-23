@@ -735,7 +735,7 @@ impl PcieBifState {
 
     /// Reads current PCIe link speed, negotiated lane width, and ASPM mode from `NV_XVE_LINK_CONTROL_STATUS`.
     pub fn read_link_status(&self, io: &mut impl RegisterIo) -> Result<PcieLinkStatus, NvStatus> {
-        let reg = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+        let reg = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
         let raw_speed = ((reg >> 16) & 0xf) as u8;
         let width = ((reg >> 20) & 0x3f) as u8;
         let aspm = match (reg & LINK_CTRL_ASPM_MASK) as u8 {
@@ -1949,5 +1949,67 @@ mod tests {
         assert_eq!(bridge_raise_fail.r8c300, 0x10);
         assert_eq!(bridge_raise_fail.r88484, 0);
         assert_eq!(bridge_raise_fail.lcs2 & 0xf, 1);
+
+        // 16. Poisoned BAR0 link-status sentinel (e.g. `0xbad3_0000`, whose [19:16] nibble is 3)
+        //     must be rejected both initially (without false Gen3 early return) and after failed
+        //     training (preserving upstream TLS + prerequisite rollback).
+        let mut bad_init = LegacyBifMock::pascal_p4_gen1();
+        bad_init.lcs = 0xbad3_0000;
+        let res_bad_init = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            4,
+            || 1,
+            |_| 0,
+            &mut bad_init,
+            |_| {},
+        );
+        assert_eq!(res_bad_init, Err(LegacyBifError::primary(NvStatus(0x56))));
+        assert_eq!(bad_init.triggers, 0);
+
+        struct PoisonPostFailIo {
+            inner: LegacyBifMock,
+            poison_lcs_after_trigger: bool,
+        }
+        impl RegisterIo for PoisonPostFailIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS && self.poison_lcs_after_trigger {
+                    return Ok(0xbad3_0000);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                let res = self.inner.write32(offset, value);
+                if offset == NV_XP_DL_MGR_0 && self.inner.triggers == 11 {
+                    self.poison_lcs_after_trigger = true;
+                }
+                res
+            }
+        }
+        let mut fail_mock = LegacyBifMock::pascal_p4_gen1();
+        fail_mock.lcs &= !LINK_CTRL_ASPM_MASK;
+        fail_mock.promote_on_trigger = None;
+        let mut poison_post_fail = PoisonPostFailIo {
+            inner: fail_mock,
+            poison_lcs_after_trigger: false,
+        };
+        let mut restored_upstream = None;
+        let res_poison_post_fail = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            4,
+            || 1,
+            |v| {
+                restored_upstream = Some(v);
+                0
+            },
+            &mut poison_post_fail,
+            |_| {},
+        );
+        assert_eq!(
+            res_poison_post_fail,
+            Err(LegacyBifError::primary(NvStatus(0xffff)))
+        );
+        assert_eq!(restored_upstream, Some(1));
+        assert_eq!(poison_post_fail.inner.r88484, 0);
+        assert_eq!(poison_post_fail.inner.lcs2 & 0xf, 1);
     }
 }
