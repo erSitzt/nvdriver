@@ -1204,14 +1204,18 @@ impl LiveIrqContext {
             };
             log_gv100_service_outcome(gpu_id, &outcome, final_servicer.active_mask, 0, pmc0);
             // If `live_irq_mask` raced concurrently with `thread_service_into_with_sink`
-            // during `nv_rs_irq_quiesce`, re-mask only the stall bank (`PMC_INTR_EN_CLEAR_0`)
-            // before returning so `synchronize_irq` guarantees stall interrupts stay masked
-            // without disabling healthy non-stall completion interrupts on PGRAPH quarantine
-            // (the chained mask callback handles non-stall quiesce independently).
-            if !self.armed.load(Ordering::SeqCst) {
+            // during `nv_rs_irq_quiesce`, serialize the `armed` check and corrective
+            // stall-bank mask with `live_irq_mask`'s `mask_all` + disarm via `lock_pmc()`
+            // so `synchronize_irq` guarantees stall interrupts stay masked without disabling
+            // healthy non-stall completion interrupts on PGRAPH quarantine.
+            self.lock_pmc();
+            let still_armed = self.armed.load(Ordering::SeqCst);
+            if !still_armed {
                 let mut top_io = IrqTopIo(pci);
                 let _ = StormGuardedServicer::mask_stall(&mut top_io, base_servicer.active_mask);
-            } else if final_servicer.active_mask != 0 && final_servicer.stuck_mask == 0 {
+            }
+            self.unlock_pmc();
+            if still_armed && final_servicer.active_mask != 0 && final_servicer.stuck_mask == 0 {
                 self.rearm_failed.store(false, Ordering::Release);
                 self.rearm_retry_budget.store(4, Ordering::Release);
             }
@@ -1584,11 +1588,15 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
             }
             return 0;
         }
+        irq.lock_pmc();
         let masked = StormGuardedServicer::mask_all(&mut irq_io).is_ok();
+        if masked {
+            irq.armed.store(false, Ordering::SeqCst);
+        }
+        irq.unlock_pmc();
         if !masked {
             return -5;
         }
-        irq.armed.store(false, Ordering::SeqCst);
         0
     }
 }
@@ -16005,8 +16013,12 @@ impl Engine for LiveEngine {
             && self.pending_gr0_sched_restore.is_some()
             && self.pending_zcull_rollback.is_none()
             && self.pending_promote_rollbacks.is_empty()
+            && self.resolve_pending_gr0_sched_restore().is_err()
         {
-            let _ = self.resolve_pending_gr0_sched_restore();
+            #[cfg(not(nv_rs_edu_guest))]
+            if self.gpu_id != 0 {
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+            }
         }
         self.unmap_bar2_method_buffers(Some(group));
         let mut i = 0;
