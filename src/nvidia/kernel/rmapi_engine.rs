@@ -17088,6 +17088,36 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    fn scrub_video_memory(
+        &mut self,
+        _gpu: u32,
+        offset: u64,
+        bytes: u64,
+        runlists: &dyn RunlistOwner,
+    ) -> NvStatus {
+        if !self.active || bytes == 0 || !matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
+            return status::OK;
+        }
+        match self.scrub_ce_memset_zero(offset, bytes, runlists) {
+            ScrubCeOutcome::Done => status::OK,
+            ScrubCeOutcome::RetirePending { .. } => NvStatus(0x65), // NV_ERR_TIMEOUT: CE work may still be in flight
+            ScrubCeOutcome::Unavailable => {
+                if bytes <= 0x1_0000 {
+                    // The caller hands the memory to a client: a lost write is not a clear.
+                    match self
+                        .pramin_zero_checked(offset, bytes)
+                        .and_then(|()| self.flush_bus_checked())
+                    {
+                        Ok(()) => status::OK,
+                        Err(st) => st,
+                    }
+                } else {
+                    NvStatus(0x65) // NV_ERR_TIMEOUT
+                }
+            }
+        }
+    }
+
     fn bind_gr_ctxsw_zcull(
         &mut self,
         _gpu: u32,
@@ -17218,36 +17248,6 @@ impl Engine for LiveEngine {
                     unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
                 }
                 st
-            }
-        }
-    }
-
-    fn scrub_video_memory(
-        &mut self,
-        _gpu: u32,
-        offset: u64,
-        bytes: u64,
-        runlists: &dyn RunlistOwner,
-    ) -> NvStatus {
-        if !self.active || bytes == 0 || !matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
-            return status::OK;
-        }
-        match self.scrub_ce_memset_zero(offset, bytes, runlists) {
-            ScrubCeOutcome::Done => status::OK,
-            ScrubCeOutcome::RetirePending { .. } => NvStatus(0x65), // NV_ERR_TIMEOUT: CE work may still be in flight
-            ScrubCeOutcome::Unavailable => {
-                if bytes <= 0x1_0000 {
-                    // The caller hands the memory to a client: a lost write is not a clear.
-                    match self
-                        .pramin_zero_checked(offset, bytes)
-                        .and_then(|()| self.flush_bus_checked())
-                    {
-                        Ok(()) => status::OK,
-                        Err(st) => st,
-                    }
-                } else {
-                    NvStatus(0x65) // NV_ERR_TIMEOUT
-                }
             }
         }
     }
