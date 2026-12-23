@@ -17,10 +17,37 @@ typedef uint32_t u32;
 struct mutex { bool held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
-struct drm_device { int refs, sections; bool unplugged; };
+struct drm_device { int refs, sections; bool unplugged; struct { bool poll_enabled; } mode_config; };
 struct drm_crtc { int vblanks; };
-struct nv_rs_drm_device { u32 gpu_id, num_heads; struct drm_device *dev; struct { struct drm_crtc base; } crtcs[2]; };
-static struct drm_device drm[2];
+struct nv_rs_drm_crtc { struct drm_crtc base; };
+typedef void nv_rs_drm_atomic_state_t;
+struct nv_rs_drm_device {
+    u32 gpu_id, num_heads;
+    bool suspended, mode_config_inited, removing, evo_poll_valid, poll_torn_down, evo_rebuild_pending;
+    struct { u32 disp_class; } caps;
+    struct mutex evo_poll_lock, suspend_lock;
+    int evo_resume_work, evo_hotplug_work;
+    u32 evo_resume_retries, evo_rebuild_retries;
+    nv_rs_drm_atomic_state_t *suspend_state;
+    struct drm_device *dev;
+    struct nv_rs_drm_crtc crtcs[2];
+};
+#define NV_RS_KMS_MAX_GPUS 8U
+#define NV_RS_KMS_MAX_HEADS 2U
+#define WRITE_ONCE(x, v) ((x) = (v))
+#define READ_ONCE(x) (x)
+#define IS_ERR(p) ((p) == NULL)
+static bool nv_rs_drm_exiting;
+static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
+static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *c) { (void)c; }
+static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *d) { (void)d; }
+static void cancel_delayed_work_sync(int *w) { (void)w; }
+static void cancel_work_sync(int *w) { (void)w; }
+static nv_rs_drm_atomic_state_t *drm_atomic_helper_suspend(struct drm_device *d) { (void)d; return NULL; }
+static void nv_rs_drm_atomic_state_put(nv_rs_drm_atomic_state_t *s) { (void)s; }
+static void drm_kms_helper_poll_disable(struct drm_device *d);
+static void nv_rs_drm_stop_polling(struct drm_device *d) { drm_kms_helper_poll_disable(d); }
+static struct drm_device drm[2] = { { .mode_config.poll_enabled = true }, { .mode_config.poll_enabled = true } };
 static struct nv_rs_drm_device devices[2] = {
     { .gpu_id = 0x100, .num_heads = 2, .dev = &drm[0] }, { .gpu_id = 0x200, .num_heads = 2, .dev = &drm[1] } };
 static int nv_rs_drm_devices;
