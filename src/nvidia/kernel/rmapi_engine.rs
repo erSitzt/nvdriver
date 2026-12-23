@@ -627,7 +627,18 @@ impl LiveIrqContext {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            core::hint::spin_loop();
+            // Both callers (`service_maxwell_thread` and `mask_maxwell_and_disarm`)
+            // run in sleepable process or threaded-IRQ context and perform BAR0 I/O
+            // under `p->access`. Sleep on contention so a higher-priority IRQ thread
+            // cannot starve a preempted or sleeping holder on the same CPU.
+            #[cfg(not(nv_rs_edu_guest))]
+            unsafe {
+                nv_rs_os_sleep_us(100);
+            }
+            #[cfg(nv_rs_edu_guest)]
+            unsafe {
+                nv_rs_os_schedule_tick();
+            }
         }
     }
 
@@ -730,12 +741,14 @@ impl LiveIrqContext {
                     for p in 0..3u32 {
                         let base = 0x4_0000 + p * 0x2000;
                         let i0 = rd(&mut io, base + 0x108);
-                        if is_pri_fault_word(i0) {
+                        let i1 = rd(&mut io, base + 0x148);
+                        if is_pri_fault_word(i0) || is_pri_fault_word(i1) {
                             pbdma_ok = false;
                             break;
                         }
                         let mut ack_i0 = i0;
-                        if (i0 & 0x0080_0000) != 0
+                        let mut ack_i1 = i1;
+                        if (i0 & PPBDMA_INTR_0_DEVICE) != 0
                             && !clear_maxwell_pbdma_device_slot(
                                 &mut io,
                                 |io, reg| io.read32(reg).map_err(|_| ()),
@@ -743,16 +756,40 @@ impl LiveIrqContext {
                                 base,
                             )
                         {
-                            ack_i0 &= !0x0080_0000;
+                            ack_i0 &= !PPBDMA_INTR_0_DEVICE;
                             pbdma_ok = false;
+                        }
+                        let fatal_i0 = i0 & !PPBDMA_INTR_0_DEVICE;
+                        let is_fatal = fatal_i0 != 0 || i1 != 0;
+                        if is_fatal {
+                            if !batch.can_accept() {
+                                ack_i0 &= !fatal_i0;
+                                ack_i1 = 0;
+                                pbdma_ok = false;
+                                batch_full = true;
+                            } else if let Ok(pbdma_ctx) = read_maxwell_pbdma_faulting_ctx(
+                                &mut io,
+                                |io, reg| io.read32(reg).map_err(|_| ()),
+                                p,
+                            ) {
+                                let summary = PgraphExceptionSummary {
+                                    exception: i0,
+                                    gpc_detail: i1,
+                                    warp_esr: 1u32 << p,
+                                    current_ctx: pbdma_ctx,
+                                    ..PgraphExceptionSummary::default()
+                                };
+                                batch.record(summary, XID_PBDMA_ERROR);
+                            } else {
+                                ack_i0 &= !fatal_i0;
+                                ack_i1 = 0;
+                                pbdma_ok = false;
+                            }
                         }
                         if ack_i0 != 0 && io.write32(base + 0x108, ack_i0).is_err() {
                             pbdma_ok = false;
                         }
-                        let i1 = rd(&mut io, base + 0x148);
-                        if is_pri_fault_word(i1) {
-                            pbdma_ok = false;
-                        } else if i1 != 0 && io.write32(base + 0x148, i1).is_err() {
+                        if ack_i1 != 0 && io.write32(base + 0x148, ack_i1).is_err() {
                             pbdma_ok = false;
                         }
                     }
@@ -10174,19 +10211,23 @@ impl LiveEngine {
         if self.arch_mode.is_maxwell() {
             for p in 0..pbdma_count {
                 let base = 0x4_0000 + p * 0x2000;
-                let Ok(i0) = self.pci_read32_checked(u64::from(base + 0x108)) else {
+                let (Ok(i0), Ok(i1)) = (
+                    self.pci_read32_checked(u64::from(base + 0x108)),
+                    self.pci_read32_checked(u64::from(base + 0x148)),
+                ) else {
                     pbdma_ok = false;
                     break;
                 };
-                if i0 == u32::MAX {
+                if i0 == u32::MAX || i1 == u32::MAX {
                     return PfifoDrainResult::Failed;
                 }
-                if is_pri_fault_word(i0) {
+                if is_pri_fault_word(i0) || is_pri_fault_word(i1) {
                     pbdma_ok = false;
                     break;
                 }
                 let mut ack_i0 = i0;
-                if (i0 & 0x0080_0000) != 0 {
+                let mut ack_i1 = i1;
+                if (i0 & PPBDMA_INTR_0_DEVICE) != 0 {
                     let mut eng_ref = self;
                     if !clear_maxwell_pbdma_device_slot(
                         &mut eng_ref,
@@ -10194,7 +10235,52 @@ impl LiveEngine {
                         |e, reg, val| e.pci_write32_checked(u64::from(reg), val).map_err(|_| ()),
                         base,
                     ) {
-                        ack_i0 &= !0x0080_0000;
+                        ack_i0 &= !PPBDMA_INTR_0_DEVICE;
+                        pbdma_ok = false;
+                    }
+                }
+                let fatal_i0 = i0 & !PPBDMA_INTR_0_DEVICE;
+                let is_fatal = fatal_i0 != 0 || i1 != 0;
+                if is_fatal && preserve_maxwell_ctxsw_timeout {
+                    let mut eng_ref = self;
+                    if let Ok(pbdma_ctx) = read_maxwell_pbdma_faulting_ctx(
+                        &mut eng_ref,
+                        |e, reg| e.pci_read32_checked(u64::from(reg)).map_err(|_| ()),
+                        p,
+                    ) {
+                        #[cfg(not(nv_rs_edu_guest))]
+                        if self.gpu_id != 0 {
+                            let epoch =
+                                unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
+                            if epoch == 0 {
+                                ack_i0 &= !fatal_i0;
+                                ack_i1 = 0;
+                                pbdma_ok = false;
+                            } else {
+                                let inst_ptr = if (pbdma_ctx & 0x8000_0000) != 0 {
+                                    u64::from(pbdma_ctx & 0x0fff_ffff) << 12
+                                } else {
+                                    0
+                                };
+                                unsafe {
+                                    nv_rs_rmapi_schedule_pgraph_rc_fault(
+                                        self.gpu_id,
+                                        self.runtime_gen,
+                                        inst_ptr,
+                                        XID_PBDMA_ERROR,
+                                        i0,
+                                        i1,
+                                        1u32 << p,
+                                        epoch,
+                                    );
+                                }
+                            }
+                        }
+                        #[cfg(nv_rs_edu_guest)]
+                        let _ = pbdma_ctx;
+                    } else {
+                        ack_i0 &= !fatal_i0;
+                        ack_i1 = 0;
                         pbdma_ok = false;
                     }
                 }
@@ -10205,20 +10291,12 @@ impl LiveEngine {
                 {
                     pbdma_ok = false;
                 }
-                match self.pci_read32_checked(u64::from(base + 0x148)) {
-                    Ok(u32::MAX) => return PfifoDrainResult::Failed,
-                    Ok(i1) if !is_pri_fault_word(i1) => {
-                        if i1 != 0
-                            && self
-                                .pci_write32_checked(u64::from(base + 0x148), i1)
-                                .is_err()
-                        {
-                            pbdma_ok = false;
-                        }
-                    }
-                    _ => {
-                        pbdma_ok = false;
-                    }
+                if ack_i1 != 0
+                    && self
+                        .pci_write32_checked(u64::from(base + 0x148), ack_i1)
+                        .is_err()
+                {
+                    pbdma_ok = false;
                 }
             }
         } else {
@@ -17132,6 +17210,56 @@ pub(crate) fn pci_read32_checked(pci: *mut c_void, offset: u64) -> Result<u32, N
         return Err(status::INVALID_STATE);
     }
     Ok(val)
+}
+
+/// Resolves the faulting channel's instance-block descriptor (`bit 31 = VALID`,
+/// `bits 27:0 = inst_ptr >> 12`) for Maxwell PBDMA `p` (`0..3`) while its stalling
+/// interrupt is still pending, using `NV_PFIFO_PBDMA_STATUS(p)` (`0x3080 + p * 4`),
+/// `NV_PPBDMA_CHANNEL(p)` (`0x40120 + p * 0x2000`), and `NV_PCCSR_CHANNEL_INST(chid)`
+/// (`0x800000 + chid * 8`). Returns `Err(())` if any register read fails or returns a
+/// PRI fault word so callers preserve fatal PBDMA bits for retry.
+#[inline(never)]
+fn read_maxwell_pbdma_faulting_ctx<C, R>(ctx: &mut C, mut read32: R, p: u32) -> Result<u32, ()>
+where
+    R: FnMut(&mut C, u32) -> Result<u32, ()>,
+{
+    use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+
+    let st = read32(ctx, 0x3080 + p * 4)?;
+    if is_pri_fault_word(st) {
+        return Err(());
+    }
+    let chan_status = (st >> 13) & 0x7;
+    if chan_status == 0 {
+        return Ok(0);
+    }
+    let chid = if chan_status == 5 {
+        if ((st >> 28) & 1) == 0 {
+            Some((st >> 16) & 0x0fff)
+        } else {
+            None
+        }
+    } else if ((st >> 12) & 1) == 0 {
+        Some(st & 0x0fff)
+    } else {
+        let ch_reg = read32(ctx, 0x4_0120 + p * 0x2000)?;
+        if is_pri_fault_word(ch_reg) {
+            return Err(());
+        }
+        Some(ch_reg & 0x0fff)
+    };
+    let Some(chid) = chid else {
+        return Ok(0);
+    };
+    let ch_inst = read32(ctx, 0x80_0000 + chid * 8)?;
+    if is_pri_fault_word(ch_inst) {
+        return Err(());
+    }
+    if (ch_inst & 0x8000_0000) != 0 && (ch_inst & 0x0fff_ffff) != 0 {
+        Ok(ch_inst)
+    } else {
+        Ok(0)
+    }
 }
 
 /// Clears the first valid PBDMA method slot (`base + 0xc0 + slot * 8`) for a Maxwell
