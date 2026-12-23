@@ -2447,6 +2447,10 @@ pub struct LiveEngine {
     pending_mmu_fault_w1c: core::sync::atomic::AtomicU32,
     pending_pbdma_w1c_i0: [core::sync::atomic::AtomicU32; 3],
     pending_pbdma_w1c_i1: [core::sync::atomic::AtomicU32; 3],
+    /// Set when `service_maxwell_ctxsw_timeout` recorded a `CTXSW_TIMEOUT` into an RC batch
+    /// and the `0x2100 = 0x100` W1C write failed; retry only the acknowledgement on the next
+    /// poll instead of scheduling duplicate RC recovery.
+    pending_ctxsw_timeout_ack: core::sync::atomic::AtomicBool,
     /// True when GM200 golden-context creation failed to confirm `GR_CUR_CTX` bit 31
     /// retirement for the scratch context; retained into rollback/deactivation until
     /// quiesced GR teardown confirms retirement.
@@ -2774,6 +2778,7 @@ impl LiveEngine {
             pending_mmu_fault_w1c: core::sync::atomic::AtomicU32::new(0),
             pending_pbdma_w1c_i0: [const { core::sync::atomic::AtomicU32::new(0) }; 3],
             pending_pbdma_w1c_i1: [const { core::sync::atomic::AtomicU32::new(0) }; 3],
+            pending_ctxsw_timeout_ack: core::sync::atomic::AtomicBool::new(false),
             golden_scratch_unretired: false,
             golden_scratch_inst: 0,
             runtime_gen: 0,
@@ -10075,7 +10080,17 @@ impl LiveEngine {
             return false;
         }
         if (fifo & 0x0000_0100) == 0 {
+            self.pending_ctxsw_timeout_ack
+                .store(false, Ordering::Release);
             return true;
+        }
+        if self.pending_ctxsw_timeout_ack.load(Ordering::Acquire) {
+            if self.pci_write32_checked(0x2100, 0x0000_0100).is_ok() {
+                self.pending_ctxsw_timeout_ack
+                    .store(false, Ordering::Release);
+                return true;
+            }
+            return false;
         }
         let Ok(sched_err) = self.pci_read32_checked(u64::from(PFIFO_INTR_SCHED_ERROR)) else {
             return false;
@@ -10102,7 +10117,13 @@ impl LiveEngine {
             },
             XID_FIFO_CTXSW_TIMEOUT,
         );
-        self.pci_write32_checked(0x2100, 0x0000_0100).is_ok()
+        if self.pci_write32_checked(0x2100, 0x0000_0100).is_ok() {
+            true
+        } else {
+            self.pending_ctxsw_timeout_ack
+                .store(true, Ordering::Release);
+            false
+        }
     }
 
     /// `NV_PFB_PRI_MMU_FAULT_STATUS` (`0x100e60`), or `None` when a Maxwell chip reads a
@@ -14356,6 +14377,8 @@ impl LiveEngine {
     fn reset_pending_mmu_fault_w1c(&self) {
         let _mmu_guard = self.irq_ctx().map(|ctx| ctx.lock_mmu_fault());
         self.pending_mmu_fault_w1c.store(0, Ordering::Release);
+        self.pending_ctxsw_timeout_ack
+            .store(false, Ordering::Release);
         for p in 0..3 {
             self.pending_pbdma_w1c_i0[p].store(0, Ordering::Release);
             self.pending_pbdma_w1c_i1[p].store(0, Ordering::Release);

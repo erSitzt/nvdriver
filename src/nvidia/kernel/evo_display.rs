@@ -75,12 +75,8 @@ static PUBLISHED_EVO_BAR1: [PublishedEvoBar1; MAX_EVO_GPUS] =
 /// `pascal_userd_bar1` (`keep_bar1_block == true`) binding. Written under
 /// `nv_rs_rmapi_lock` and read under `nv_rs_rm_api_lock` so `unregister_slot()`
 /// keeps the shared `BAR1_BLOCK` bound while engine channels remain unconfirmed.
-static ENGINE_RETAINED_BAR1_GPUS: [AtomicU32; MAX_EVO_GPUS] = [
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-    AtomicU32::new(0),
-];
+static ENGINE_RETAINED_BAR1_GPUS: [AtomicU32; MAX_EVO_GPUS] =
+    [const { AtomicU32::new(0) }; MAX_EVO_GPUS];
 
 #[inline(never)]
 pub(crate) fn set_engine_bar1_userd_retained(gpu_id: u32, retained: bool) {
@@ -1561,6 +1557,13 @@ pub(crate) unsafe fn configure_maxwell_bar1_only(
                 }
             }
             if slot.owner_gpu_id == Some(gpu_id) && slot.pci.is_null() {
+                if slot.rt.has_any_channel() || slot.quiesce_pending {
+                    if !quiesce_all_evo_channels(pci) {
+                        slot.quiesce_pending = true;
+                        return false;
+                    }
+                    slot.quiesce_pending = false;
+                }
                 if slot.rt.bar1_bound {
                     slot.bar1_identity_bytes = 0;
                     publish_slot_bar1(slot);
