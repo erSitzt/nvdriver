@@ -5176,8 +5176,9 @@ impl LiveEngine {
 
     /// Reconciles uncertain Maxwell MMU v1 PDE clears retained after an unconfirmed write +
     /// failed readback: independently checks whether `small_pt` / `big_pt` were detached,
-    /// queuing any detached child into `pending_v1_reclaim_*` with invalidation debt before
-    /// retiring the uncertain record.
+    /// queuing any detached child into `pending_v1_reclaim_*` with invalidation debt and
+    /// moving any still-linked child into `abandoned_v1_map_links` before retiring the
+    /// uncertain record.
     #[inline(never)]
     fn reconcile_uncertain_v1_detaches(&mut self) {
         if !self.active || self.pci.is_null() {
@@ -5203,10 +5204,25 @@ impl LiveEngine {
             };
             let small_detached = u_small != 0 && cur_small != u_small;
             let big_detached = u_big != 0 && cur_big != u_big;
+            let queue_small_abandoned = u_small != 0
+                && cur_small == u_small
+                && !self
+                    .abandoned_v1_map_links
+                    .as_slice()
+                    .contains(&(u_pdb, u_pde, u_small, false));
+            let queue_big_abandoned = u_big != 0
+                && cur_big == u_big
+                && !self
+                    .abandoned_v1_map_links
+                    .as_slice()
+                    .contains(&(u_pdb, u_pde, u_big, true));
+            let extra_abandoned =
+                usize::from(queue_small_abandoned) + usize::from(queue_big_abandoned);
             if (small_detached && !self.pending_v1_reclaim_128k.reserve_one())
                 || (big_detached && !self.pending_v1_reclaim_8k.reserve_one())
                 || ((small_detached || big_detached)
                     && !self.reserve_pending_unmap_invalidation(u_pdb))
+                || (extra_abandoned > 0 && !self.abandoned_v1_map_links.reserve(extra_abandoned))
             {
                 i += 1;
                 continue;
@@ -5219,6 +5235,16 @@ impl LiveEngine {
             }
             if small_detached || big_detached {
                 self.record_pending_unmap_invalidation(u_pdb);
+            }
+            if queue_small_abandoned {
+                let _ = self
+                    .abandoned_v1_map_links
+                    .push((u_pdb, u_pde, u_small, false));
+            }
+            if queue_big_abandoned {
+                let _ = self
+                    .abandoned_v1_map_links
+                    .push((u_pdb, u_pde, u_big, true));
             }
             let last = self.uncertain_v1_detaches.len() - 1;
             self.uncertain_v1_detaches.as_mut_slice().swap(i, last);
@@ -9231,6 +9257,7 @@ impl LiveEngine {
             }
             if self.arch_mode.is_maxwell() {
                 self.reconcile_uncertain_v1_detaches();
+                self.drain_abandoned_v1_map_links();
                 self.retry_confirmed_v1_reclaims();
                 for _ in 0..64 {
                     let next_pair = self
@@ -12798,6 +12825,9 @@ impl LiveEngine {
             self.drain_abandoned_v1_map_links();
             self.reconcile_pending_v1_pt_publishes(None);
             self.reconcile_uncertain_v1_detaches();
+            if !self.abandoned_v1_map_links.is_empty() {
+                self.drain_abandoned_v1_map_links();
+            }
             // If final reconciliation uncovered new Maxwell v1 detach invalidation debt,
             // run one bounded checked root-invalidation pass before retrying reclaims.
             if self.arch_mode.is_maxwell() {
