@@ -13222,17 +13222,12 @@ impl LiveEngine {
         if !binding.keep_bar1_block {
             self.flush_pascal_bar1()?;
         } else if self.arch_mode.is_maxwell() {
+            // Clear the lock-free retention marker here under the node lock; the actual
+            // `evo_display::unregister_pre_gsp_display()` + `has_retained_bar1_binding()`
+            // teardown runs strictly under `nv_rs_rm_api_lock` in `deactivate_runtime` /
+            // `is_engine_retired` to preserve lock ordering on `EVO_SLOTS`.
             #[cfg(not(nv_rs_edu_guest))]
             crate::evo_display::set_engine_bar1_userd_retained(self.gpu_id, false);
-            #[cfg(all(not(test), not(nv_rs_edu_guest)))]
-            {
-                if unsafe { crate::evo_display::has_retained_bar1_binding(self.gpu_id) } {
-                    unsafe { crate::evo_display::unregister_pre_gsp_display(self.gpu_id) };
-                    if unsafe { crate::evo_display::has_retained_bar1_binding(self.gpu_id) } {
-                        return Err(-5);
-                    }
-                }
-            }
         }
         self.pascal_userd_bar1 = None;
         Ok(())
