@@ -906,6 +906,9 @@ struct nv_rs_kms_semsurf_waiter {
 	bool slot_reserved;
 	bool rm_reserved;
 	bool rm_mod_pinned;
+	void (*retire_cb)(void *ctx);
+	void *retire_ctx;
+	struct module *retire_mod;
 };
 
 static atomic_long_t nv_rs_kms_waiter_id_gen = ATOMIC_LONG_INIT(0);
@@ -11232,8 +11235,14 @@ static void kms_semsurf_waiter_put(struct nv_rs_kms_semsurf_waiter *w)
 		struct nv_rs_kms_semsurf *ss = (w->rm_backed || w->slot_reserved) ? w->ss : NULL;
 		bool release_slot = w->slot_reserved && ss != NULL;
 		bool put_mod = w->rm_mod_pinned;
+		void (*retire_cb)(void *) = w->retire_cb;
+		void *retire_ctx = w->retire_ctx;
+		struct module *retire_mod = w->retire_mod;
 
 		w->rm_mod_pinned = false;
+		w->retire_cb = NULL;
+		w->retire_ctx = NULL;
+		w->retire_mod = NULL;
 		kfree(w);
 		if (release_slot) {
 			unsigned long flags;
@@ -11245,6 +11254,10 @@ static void kms_semsurf_waiter_put(struct nv_rs_kms_semsurf_waiter *w)
 		}
 		if (ss)
 			kms_semsurf_put(ss);
+		if (retire_cb)
+			retire_cb(retire_ctx);
+		if (retire_mod)
+			module_put(retire_mod);
 		if (put_mod)
 			module_put(THIS_MODULE);
 	}
@@ -11746,6 +11759,18 @@ kms_semsurf_reserve_auto_update_waiter(struct nv_rs_kms_semsurf *ss)
 		}
 	}
 	return w;
+}
+
+static void kms_semsurf_set_waiter_retire_cb(struct nv_rs_kms_semsurf_waiter *w,
+					     void (*cb)(void *ctx),
+					     void *ctx,
+					     void *owner_mod)
+{
+	if (!w)
+		return;
+	w->retire_cb = cb;
+	w->retire_ctx = ctx;
+	w->retire_mod = (struct module *)owner_mod;
 }
 
 static void kms_semsurf_free_auto_update_waiter(struct nv_rs_kms_semsurf_waiter *w)
@@ -12660,6 +12685,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->semsurf_auto_update     = kms_semsurf_auto_update;
 	out_ops->semsurf_alloc_auto_update_waiter   = kms_semsurf_alloc_auto_update_waiter;
 	out_ops->semsurf_reserve_auto_update_waiter = kms_semsurf_reserve_auto_update_waiter;
+	out_ops->semsurf_set_waiter_retire_cb       = kms_semsurf_set_waiter_retire_cb;
 	out_ops->semsurf_free_auto_update_waiter    = kms_semsurf_free_auto_update_waiter;
 	out_ops->semsurf_auto_update_reserved     = kms_semsurf_auto_update_reserved;
 	out_ops->semsurf_cancel_auto_updates = kms_semsurf_cancel_auto_updates;
