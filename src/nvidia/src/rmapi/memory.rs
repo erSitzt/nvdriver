@@ -10760,7 +10760,7 @@ mod tests {
             let arch = if turing_plus {
                 PteArch::TuringPlus
             } else {
-                PteArch::Gm200ToVolta
+                PteArch::PascalToVolta
             };
             resources_for_arch(
                 &mut params,
