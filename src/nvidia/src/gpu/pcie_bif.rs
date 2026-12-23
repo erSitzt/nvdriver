@@ -407,7 +407,7 @@ fn poll_xp_link_config_idle<R: RegisterIo>(
 ) -> Result<u32, NvStatus> {
     for _ in 0..200 {
         let val = io.read32(NV_XP_PL_LINK_CONFIG_0)?;
-        if val != u32::MAX && (val >> 20) != 0xbad && (val & 0x1f) == 0 {
+        if is_valid_bar0_reg(val) && (val & 0x1f) == 0 {
             return Ok(val);
         }
         delay_us(250);
@@ -476,9 +476,9 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
             io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
             poll_xp_link_config_idle(io, delay_us)?;
             let st = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-            if st != u32::MAX && (st >> 20) != 0xbad {
+            if is_valid_bar0_reg(st) {
                 observed = PcieSpeed::from_raw(((st >> 16) & 0xf) as u8).unwrap_or(before);
-                if observed == target {
+                if observed == target && (st & LINK_STATUS_TRAINING_BIT) == 0 {
                     return Ok((before, observed));
                 }
             }
@@ -602,13 +602,17 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         } else {
             update_reg_saved(io, NV_XP_PL_CYA_1, 0, 0x0080_0000, &mut s_cya1)?;
         }
-        update_reg_saved(
-            io,
-            NV_XP_PL_LINK_CONFIG_0,
-            0x000c_0000,
-            pascal_link_rate_bits(before),
-            &mut s_cfg0,
-        )?;
+        let cfg0_cur = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
+        let cfg0_old = if (cfg0_cur & 0x1f) == 0 {
+            cfg0_cur
+        } else {
+            poll_xp_link_config_idle(io, &mut delay_us)?
+        };
+        let cfg0_new = (cfg0_old & !0x000c_0000) | pascal_link_rate_bits(before);
+        if cfg0_new != cfg0_old {
+            io.write32(NV_XP_PL_LINK_CONFIG_0, cfg0_new)?;
+            s_cfg0 = Some(cfg0_old);
+        }
         // Remainder of stock `_nv017632rm` (`bifStateLoad`) ahead of `_nv017756rm` -> `_nv017105rm`:
         //   * `+0x4f0` (`_nv017590rm` on `GM107–GM206` & `GP100–GP104`, no-op on `GP106–GP108`):
         //     `0x8b940[4:0] = chip_bits`, `0x8c384 |= 0xc000_0004`, `0x88708 |= 1`
@@ -674,10 +678,14 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
     match trigger_pascal_xp_link_change(io, target, &mut delay_us) {
         Ok((b, after)) => Ok(Some((b, target, after))),
         Err(mut err) => {
-            let link_reached_target = bif
-                .read_link_status(io)
+            let link_reached_target = io
+                .read32(NV_XVE_LINK_CONTROL_STATUS)
                 .ok()
-                .is_some_and(|st| st.speed >= target);
+                .filter(|&st| is_valid_bar0_reg(st) && (st & LINK_STATUS_TRAINING_BIT) == 0)
+                .is_some_and(|st| {
+                    PcieSpeed::from_raw(((st >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1)
+                        >= target
+                });
             if !link_reached_target {
                 let mut outer_cleanup = err.cleanup_status;
                 if raised_upstream && set_upstream_tls(prev_upstream) != 0 {
@@ -1490,23 +1498,25 @@ mod tests {
                 })
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                let idx = match offset {
+                    NV_XP_DL_MGR_0 => Some(0),
+                    NV_XVE_LINK_CONTROL_STATUS => Some(1),
+                    NV_XP_CYA_8C300 => Some(2),
+                    _ => None,
+                };
                 if let Some((fail_off, allow)) = self.fail_write_offset {
                     if fail_off == offset {
-                        let idx = match offset {
-                            NV_XP_DL_MGR_0 => Some(0),
-                            NV_XVE_LINK_CONTROL_STATUS => Some(1),
-                            NV_XP_CYA_8C300 => Some(2),
-                            _ => None,
-                        };
                         if let Some(i) = idx {
                             if self.write_counts[i] >= allow {
                                 return Err(NvStatus(0x56));
                             }
-                            self.write_counts[i] += 1;
                         } else if allow == 0 {
                             return Err(NvStatus(0x56));
                         }
                     }
+                }
+                if let Some(i) = idx {
+                    self.write_counts[i] += 1;
                 }
                 match offset {
                     NV_THERM_PCIE_GEN_CTRL => self.r2241c = value,
@@ -2073,5 +2083,116 @@ mod tests {
         assert_eq!(restored_upstream, Some(1));
         assert_eq!(poison_post_fail.inner.r88484, 0);
         assert_eq!(poison_post_fail.inner.lcs2 & 0xf, 1);
+
+        // 17. Blocking review regressions (`gpt-6.3-astra`):
+        //   (a) Initially busy `NV_XP_PL_LINK_CONFIG_0` (`[4:0] != 0`) with mismatched rate bits must
+        //       settle to idle before rewriting `[19:18]` (and abort before writing if stuck busy);
+        struct BusyInitCfg0Io {
+            inner: LegacyBifMock,
+            busy_cfg0_reads: u32,
+            saw_busy_cfg0_write: bool,
+        }
+        impl RegisterIo for BusyInitCfg0Io {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 && self.busy_cfg0_reads > 0 {
+                    self.busy_cfg0_reads -= 1;
+                    return Ok(self.inner.cfg0 | 0x1);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 && self.busy_cfg0_reads > 0 {
+                    self.saw_busy_cfg0_write = true;
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut busy_settles = BusyInitCfg0Io {
+            inner: LegacyBifMock::pascal_p4_gen1(), // `cfg0` starts at Gen3 mismatch while `lcs` is Gen1
+            busy_cfg0_reads: 3,
+            saw_busy_cfg0_write: false,
+        };
+        let res_busy_settles = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            4,
+            || 1,
+            |_| 0,
+            &mut busy_settles,
+            |_| {},
+        );
+        assert_eq!(
+            res_busy_settles,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert!(!busy_settles.saw_busy_cfg0_write);
+        assert_eq!(busy_settles.inner.write_counts[1], 2); // ASPM cleared & restored cleanly
+
+        let mut stuck_busy_cfg0 = LegacyBifMock::pascal_p4_gen1();
+        stuck_busy_cfg0.cfg0 = 0x000c_5801; // busy directive + mismatched Gen3 rate
+        let res_stuck_cfg0 = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            4,
+            || 1,
+            |_| 0,
+            &mut stuck_busy_cfg0,
+            |_| {},
+        );
+        assert_eq!(res_stuck_cfg0, Err(LegacyBifError::primary(NvStatus(0x65))));
+        assert_eq!(stuck_busy_cfg0.cfg0, 0x000c_5801);
+        assert_eq!(stuck_busy_cfg0.triggers, 0);
+
+        //   (b) Transient `target` speed with `LINK_STATUS_TRAINING_BIT` still set, followed by
+        //       settled `Gen1` fallback, must NOT report `Ok(Gen3)` or skip rollback.
+        struct TransientTrainingIo {
+            inner: LegacyBifMock,
+            reads_since_trigger: u32,
+        }
+        impl RegisterIo for TransientTrainingIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS && self.inner.triggers > 0 {
+                    self.reads_since_trigger += 1;
+                    // On the first post-trigger check inside the loop, report transient Gen3
+                    // with active training bit; on every subsequent check (and outer rollback)
+                    // report settled Gen1.
+                    if self.reads_since_trigger == 1 {
+                        return Ok((16 << 20) | LINK_STATUS_TRAINING_BIT | (3 << 16));
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                let res = self.inner.write32(offset, value);
+                if offset == NV_XP_PL_LINK_CONFIG_0 && (value & 1) != 0 {
+                    self.reads_since_trigger = 0;
+                }
+                res
+            }
+        }
+        let mut transient_mock = LegacyBifMock::pascal_p4_gen1();
+        transient_mock.promote_on_trigger = None;
+        let mut transient = TransientTrainingIo {
+            inner: transient_mock,
+            reads_since_trigger: 0,
+        };
+        let mut transient_upstream = Some(1u32);
+        let res_transient = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            4,
+            || 1,
+            |v| {
+                transient_upstream = Some(v);
+                0
+            },
+            &mut transient,
+            |_| {},
+        );
+        assert_eq!(
+            res_transient,
+            Err(LegacyBifError::primary(NvStatus(0xffff)))
+        );
+        assert_eq!(transient_upstream, Some(1));
+        assert_eq!(transient.inner.triggers, 11);
+        assert_eq!(transient.inner.r88484, 0);
+        assert_eq!(transient.inner.lcs2 & 0xf, 1);
     }
 }
