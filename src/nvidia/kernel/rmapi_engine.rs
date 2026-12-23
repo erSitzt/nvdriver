@@ -567,6 +567,8 @@ struct LiveIrqContext {
     total_serviced: AtomicU32,
     mmu_fault_lock: AtomicBool,
     pending_mmu_fault_w1c: AtomicU32,
+    pending_pbdma_w1c_i0: [AtomicU32; 3],
+    pending_pbdma_w1c_i1: [AtomicU32; 3],
 }
 
 struct MmuFaultLockGuard<'a>(&'a AtomicBool);
@@ -594,6 +596,8 @@ impl LiveIrqContext {
             total_serviced: AtomicU32::new(0),
             mmu_fault_lock: AtomicBool::new(false),
             pending_mmu_fault_w1c: AtomicU32::new(0),
+            pending_pbdma_w1c_i0: [const { AtomicU32::new(0) }; 3],
+            pending_pbdma_w1c_i1: [const { AtomicU32::new(0) }; 3],
         }
     }
 
@@ -663,6 +667,10 @@ impl LiveIrqContext {
         if prev_gen != runtime_gen {
             let _mmu_guard = self.lock_mmu_fault();
             self.pending_mmu_fault_w1c.store(0, Ordering::Release);
+            for p in 0..3 {
+                self.pending_pbdma_w1c_i0[p].store(0, Ordering::Release);
+                self.pending_pbdma_w1c_i1[p].store(0, Ordering::Release);
+            }
         }
         self.pci.store(pci, Ordering::Release);
     }
@@ -740,6 +748,8 @@ impl LiveIrqContext {
                     let mut pbdma_ok = true;
                     for p in 0..3u32 {
                         let base = 0x4_0000 + p * 0x2000;
+                        let idx = p as usize;
+                        let _fault_guard = self.lock_mmu_fault();
                         let i0 = rd(&mut io, base + 0x108);
                         let i1 = rd(&mut io, base + 0x148);
                         if is_pri_fault_word(i0) || is_pri_fault_word(i1) {
@@ -760,11 +770,17 @@ impl LiveIrqContext {
                             pbdma_ok = false;
                         }
                         let fatal_i0 = i0 & !PPBDMA_INTR_0_DEVICE;
-                        let is_fatal = fatal_i0 != 0 || i1 != 0;
-                        if is_fatal {
+                        let prev_i0 =
+                            self.pending_pbdma_w1c_i0[idx].load(Ordering::Acquire) & fatal_i0;
+                        let prev_i1 = self.pending_pbdma_w1c_i1[idx].load(Ordering::Acquire) & i1;
+                        let new_fatal_i0 = fatal_i0 & !prev_i0;
+                        let new_fatal_i1 = i1 & !prev_i1;
+                        let mut recorded_i0 = 0u32;
+                        let mut recorded_i1 = 0u32;
+                        if new_fatal_i0 != 0 || new_fatal_i1 != 0 {
                             if !batch.can_accept() {
-                                ack_i0 &= !fatal_i0;
-                                ack_i1 = 0;
+                                ack_i0 &= !new_fatal_i0;
+                                ack_i1 &= !new_fatal_i1;
                                 pbdma_ok = false;
                                 batch_full = true;
                             } else if let Ok(pbdma_ctx) = read_maxwell_pbdma_faulting_ctx(
@@ -773,24 +789,36 @@ impl LiveIrqContext {
                                 p,
                             ) {
                                 let summary = PgraphExceptionSummary {
-                                    exception: i0,
-                                    gpc_detail: i1,
+                                    exception: new_fatal_i0 | (i0 & PPBDMA_INTR_0_DEVICE),
+                                    gpc_detail: new_fatal_i1,
                                     warp_esr: 1u32 << p,
                                     current_ctx: pbdma_ctx,
                                     ..PgraphExceptionSummary::default()
                                 };
                                 batch.record(summary, XID_PBDMA_ERROR);
+                                recorded_i0 = new_fatal_i0;
+                                recorded_i1 = new_fatal_i1;
                             } else {
-                                ack_i0 &= !fatal_i0;
-                                ack_i1 = 0;
+                                ack_i0 &= !new_fatal_i0;
+                                ack_i1 &= !new_fatal_i1;
                                 pbdma_ok = false;
                             }
                         }
+                        let submitted_i0 = prev_i0 | recorded_i0;
                         if ack_i0 != 0 && io.write32(base + 0x108, ack_i0).is_err() {
+                            self.pending_pbdma_w1c_i0[idx].store(submitted_i0, Ordering::Release);
                             pbdma_ok = false;
+                        } else {
+                            self.pending_pbdma_w1c_i0[idx]
+                                .store(submitted_i0 & !ack_i0, Ordering::Release);
                         }
+                        let submitted_i1 = prev_i1 | recorded_i1;
                         if ack_i1 != 0 && io.write32(base + 0x148, ack_i1).is_err() {
+                            self.pending_pbdma_w1c_i1[idx].store(submitted_i1, Ordering::Release);
                             pbdma_ok = false;
+                        } else {
+                            self.pending_pbdma_w1c_i1[idx]
+                                .store(submitted_i1 & !ack_i1, Ordering::Release);
                         }
                     }
                     let fifo = rd(&mut io, 0x2100);
@@ -2417,6 +2445,8 @@ pub struct LiveEngine {
     /// Pending `0x259c` MMU fault unit bits already scheduled for RC whose W1C clear
     /// failed transiently; prevents duplicate RC scheduling on retry passes.
     pending_mmu_fault_w1c: core::sync::atomic::AtomicU32,
+    pending_pbdma_w1c_i0: [core::sync::atomic::AtomicU32; 3],
+    pending_pbdma_w1c_i1: [core::sync::atomic::AtomicU32; 3],
     /// True when GM200 golden-context creation failed to confirm `GR_CUR_CTX` bit 31
     /// retirement for the scratch context; retained into rollback/deactivation until
     /// quiesced GR teardown confirms retirement.
@@ -2742,6 +2772,8 @@ impl LiveEngine {
             irq_ctx_slot: u8::MAX,
             non_irq_retry_budget: 4,
             pending_mmu_fault_w1c: core::sync::atomic::AtomicU32::new(0),
+            pending_pbdma_w1c_i0: [const { core::sync::atomic::AtomicU32::new(0) }; 3],
+            pending_pbdma_w1c_i1: [const { core::sync::atomic::AtomicU32::new(0) }; 3],
             golden_scratch_unretired: false,
             golden_scratch_inst: 0,
             runtime_gen: 0,
@@ -10211,6 +10243,9 @@ impl LiveEngine {
         if self.arch_mode.is_maxwell() {
             for p in 0..pbdma_count {
                 let base = 0x4_0000 + p * 0x2000;
+                let idx = p as usize;
+                let _fault_guard = self.irq_ctx().map(|ctx| ctx.lock_mmu_fault());
+                let (pending_i0, pending_i1) = self.pending_pbdma_w1c_refs(idx);
                 let (Ok(i0), Ok(i1)) = (
                     self.pci_read32_checked(u64::from(base + 0x108)),
                     self.pci_read32_checked(u64::from(base + 0x148)),
@@ -10240,8 +10275,13 @@ impl LiveEngine {
                     }
                 }
                 let fatal_i0 = i0 & !PPBDMA_INTR_0_DEVICE;
-                let is_fatal = fatal_i0 != 0 || i1 != 0;
-                if is_fatal && preserve_maxwell_ctxsw_timeout {
+                let prev_i0 = pending_i0.load(Ordering::Acquire) & fatal_i0;
+                let prev_i1 = pending_i1.load(Ordering::Acquire) & i1;
+                let new_fatal_i0 = fatal_i0 & !prev_i0;
+                let new_fatal_i1 = i1 & !prev_i1;
+                let mut recorded_i0 = 0u32;
+                let mut recorded_i1 = 0u32;
+                if (new_fatal_i0 != 0 || new_fatal_i1 != 0) && preserve_maxwell_ctxsw_timeout {
                     let mut eng_ref = self;
                     if let Ok(pbdma_ctx) = read_maxwell_pbdma_faulting_ctx(
                         &mut eng_ref,
@@ -10253,8 +10293,8 @@ impl LiveEngine {
                             let epoch =
                                 unsafe { nv_rs_rmapi_pgraph_rc_reserve_slot(self.gpu_id, true) };
                             if epoch == 0 {
-                                ack_i0 &= !fatal_i0;
-                                ack_i1 = 0;
+                                ack_i0 &= !new_fatal_i0;
+                                ack_i1 &= !new_fatal_i1;
                                 pbdma_ok = false;
                             } else {
                                 let inst_ptr = if (pbdma_ctx & 0x8000_0000) != 0 {
@@ -10268,35 +10308,52 @@ impl LiveEngine {
                                         self.runtime_gen,
                                         inst_ptr,
                                         XID_PBDMA_ERROR,
-                                        i0,
-                                        i1,
+                                        new_fatal_i0 | (i0 & PPBDMA_INTR_0_DEVICE),
+                                        new_fatal_i1,
                                         1u32 << p,
                                         epoch,
                                     );
                                 }
+                                recorded_i0 = new_fatal_i0;
+                                recorded_i1 = new_fatal_i1;
                             }
+                        } else {
+                            recorded_i0 = new_fatal_i0;
+                            recorded_i1 = new_fatal_i1;
                         }
                         #[cfg(nv_rs_edu_guest)]
-                        let _ = pbdma_ctx;
+                        {
+                            let _ = pbdma_ctx;
+                            recorded_i0 = new_fatal_i0;
+                            recorded_i1 = new_fatal_i1;
+                        }
                     } else {
-                        ack_i0 &= !fatal_i0;
-                        ack_i1 = 0;
+                        ack_i0 &= !new_fatal_i0;
+                        ack_i1 &= !new_fatal_i1;
                         pbdma_ok = false;
                     }
                 }
+                let submitted_i0 = prev_i0 | recorded_i0;
                 if ack_i0 != 0
                     && self
                         .pci_write32_checked(u64::from(base + 0x108), ack_i0)
                         .is_err()
                 {
+                    pending_i0.store(submitted_i0, Ordering::Release);
                     pbdma_ok = false;
+                } else {
+                    pending_i0.store(submitted_i0 & !ack_i0, Ordering::Release);
                 }
+                let submitted_i1 = prev_i1 | recorded_i1;
                 if ack_i1 != 0
                     && self
                         .pci_write32_checked(u64::from(base + 0x148), ack_i1)
                         .is_err()
                 {
+                    pending_i1.store(submitted_i1, Ordering::Release);
                     pbdma_ok = false;
+                } else {
+                    pending_i1.store(submitted_i1 & !ack_i1, Ordering::Release);
                 }
             }
         } else {
@@ -14290,11 +14347,30 @@ impl LiveEngine {
     }
 
     #[inline]
+    fn pending_pbdma_w1c_refs(
+        &self,
+        idx: usize,
+    ) -> (&core::sync::atomic::AtomicU32, &core::sync::atomic::AtomicU32) {
+        match self.irq_ctx() {
+            Some(ctx) => (&ctx.pending_pbdma_w1c_i0[idx], &ctx.pending_pbdma_w1c_i1[idx]),
+            None => (&self.pending_pbdma_w1c_i0[idx], &self.pending_pbdma_w1c_i1[idx]),
+        }
+    }
+
+    #[inline]
     fn reset_pending_mmu_fault_w1c(&self) {
         let _mmu_guard = self.irq_ctx().map(|ctx| ctx.lock_mmu_fault());
         self.pending_mmu_fault_w1c.store(0, Ordering::Release);
+        for p in 0..3 {
+            self.pending_pbdma_w1c_i0[p].store(0, Ordering::Release);
+            self.pending_pbdma_w1c_i1[p].store(0, Ordering::Release);
+        }
         if let Some(ctx) = self.irq_ctx() {
             ctx.pending_mmu_fault_w1c.store(0, Ordering::Release);
+            for p in 0..3 {
+                ctx.pending_pbdma_w1c_i0[p].store(0, Ordering::Release);
+                ctx.pending_pbdma_w1c_i1[p].store(0, Ordering::Release);
+            }
         }
     }
 
