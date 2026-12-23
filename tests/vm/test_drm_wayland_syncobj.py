@@ -313,6 +313,7 @@ static struct {
     int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *, u64, u64, u64);
     struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
     struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(struct nv_rs_kms_semsurf *);
+    void (*semsurf_set_waiter_retire_cb)(struct nv_rs_kms_semsurf_waiter *, void (*)(void *), void *, void *);
     void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *);
     int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *, u64, u64, u64,
                                         struct nv_rs_kms_semsurf_waiter **);
@@ -602,6 +603,7 @@ int main(void) {
                 extract_function(source, "static void nv_rs_semsurf_fence_init("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_prime_fence("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
+                extract_function(source, "static void nv_rs_semsurf_retire_file_charge("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wcb_if_queued("),
                 extract_function(source, "static bool nv_rs_cancel_pending_waits("),
@@ -1123,6 +1125,7 @@ static struct {
     int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *, u64, u64, u64);
     struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
     struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(struct nv_rs_kms_semsurf *);
+    void (*semsurf_set_waiter_retire_cb)(struct nv_rs_kms_semsurf_waiter *, void (*)(void *), void *, void *);
     void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *);
     int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *, u64, u64, u64,
                                         struct nv_rs_kms_semsurf_waiter **);
@@ -1536,6 +1539,7 @@ int main(void) {
                 extract_function(source, "static bool nv_rs_cancel_active_fences("),
                 extract_function(source, "static void nv_rs_semsurf_fence_init("),
                 extract_function(source, "static struct dma_fence *nv_rs_create_semsurf_fence("),
+                extract_function(source, "static void nv_rs_semsurf_retire_file_charge("),
                 extract_function(source, "static void nv_rs_semsurf_put_wcb("),
                 extract_function(source, "static void nv_rs_semsurf_drop_wcb_if_queued("),
                 extract_function(source, "static bool nv_rs_cancel_pending_waits("),
@@ -2107,6 +2111,7 @@ static struct {
     int (*semsurf_auto_update)(struct nv_rs_kms_semsurf *, u64, u64, u64);
     struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
     struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(struct nv_rs_kms_semsurf *);
+    void (*semsurf_set_waiter_retire_cb)(struct nv_rs_kms_semsurf_waiter *, void (*)(void *), void *, void *);
     void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *);
     int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *, u64, u64, u64,
                                         struct nv_rs_kms_semsurf_waiter **);

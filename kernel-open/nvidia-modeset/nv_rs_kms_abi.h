@@ -340,6 +340,9 @@ struct nv_rs_kms_ops {
 	struct nv_rs_kms_semsurf_waiter *(*semsurf_alloc_auto_update_waiter)(void);
 	struct nv_rs_kms_semsurf_waiter *(*semsurf_reserve_auto_update_waiter)(
 		struct nv_rs_kms_semsurf *ss);
+	void (*semsurf_set_waiter_retire_cb)(struct nv_rs_kms_semsurf_waiter *w,
+					     void (*cb)(void *ctx), void *ctx,
+					     void *owner_mod);
 	void (*semsurf_free_auto_update_waiter)(struct nv_rs_kms_semsurf_waiter *w);
 	int (*semsurf_auto_update_reserved)(struct nv_rs_kms_semsurf *ss,
 					    u64 index, u64 wait_value, u64 new_value,

@@ -244,6 +244,9 @@ struct nv_rs_kms_semsurf_waiter {
     bool slot_reserved;
     bool rm_reserved;
     bool rm_mod_pinned;
+    void (*retire_cb)(void *ctx);
+    void *retire_ctx;
+    struct module *retire_mod;
 };
 static atomic_long_t nv_rs_kms_waiter_id_gen = ATOMIC_LONG_INIT(0);
 struct nv_rs_kms_semsurf {

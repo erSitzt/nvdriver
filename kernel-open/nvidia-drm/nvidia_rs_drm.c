@@ -2169,6 +2169,14 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 	return &nf->base;
 }
 
+static void nv_rs_semsurf_retire_file_charge(void *ctx)
+{
+	struct nv_rs_drm_file_priv *fp = ctx;
+
+	atomic_dec(&fp->pending_semsurf_waits);
+	nv_rs_drm_file_priv_put(fp);
+}
+
 static void nv_rs_semsurf_put_wcb(struct nv_rs_semsurf_wait_cb *wcb)
 {
 	if (refcount_dec_and_test(&wcb->refs)) {
@@ -3611,6 +3619,27 @@ static int nv_rs_ioctl_semsurf_fence_wait(struct drm_device *dev, void *data,
 			goto out_put;
 		}
 		wcb->reserved_waiter = res;
+		if (wcb->owner_fp && nv_kms.semsurf_set_waiter_retire_cb) {
+			if (!try_module_get(THIS_MODULE)) {
+				if (nv_kms.semsurf_free_auto_update_waiter)
+					nv_kms.semsurf_free_auto_update_waiter(res);
+				atomic_dec(&wcb->owner_fp->pending_semsurf_waits);
+				nv_rs_drm_file_priv_put(wcb->owner_fp);
+				wcb->owner_fp = NULL;
+				kfree(wcb);
+				module_put(THIS_MODULE);
+				dma_fence_put(in_fence);
+				ret = -ENODEV;
+				goto out_put;
+			}
+			nv_kms.semsurf_set_waiter_retire_cb(res,
+							    nv_rs_semsurf_retire_file_charge,
+							    wcb->owner_fp,
+							    THIS_MODULE);
+			/* Charge ownership transferred to KMS waiter lifecycle so it stays
+			 * accounted until KMS retires or cancels the handed-off waiter. */
+			wcb->owner_fp = NULL;
+		}
 	} else if (ctx_gem->fence_ctx_gpu_backed && nv_kms.semsurf_alloc_auto_update_waiter) {
 		wcb->reserved_waiter = nv_kms.semsurf_alloc_auto_update_waiter();
 		if (!wcb->reserved_waiter) {
