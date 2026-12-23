@@ -63,6 +63,8 @@ unsafe extern "C" {
     fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_sleep_us(microseconds: u32);
     #[cfg(test)]
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -602,7 +604,18 @@ impl LiveIrqContext {
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            core::hint::spin_loop();
+            // Every caller runs in sleepable process or threaded-IRQ context and
+            // performs `p->access`-mutexed BAR0 I/O while holding this lock. Sleep
+            // uninterruptibly on contention so a higher-priority IRQ thread cannot
+            // starve a preempted or sleeping holder on the same CPU.
+            #[cfg(not(nv_rs_edu_guest))]
+            unsafe {
+                nv_rs_os_sleep_us(100);
+            }
+            #[cfg(nv_rs_edu_guest)]
+            unsafe {
+                nv_rs_os_schedule_tick();
+            }
         }
         MmuFaultLockGuard(&self.mmu_fault_lock)
     }
@@ -631,12 +644,12 @@ impl LiveIrqContext {
         servicer: StormGuardedServicer,
     ) {
         self.gpu_id.store(gpu_id, Ordering::Release);
-        self.runtime_gen.store(runtime_gen, Ordering::Release);
+        let prev_gen = self.runtime_gen.swap(runtime_gen, Ordering::AcqRel);
         self.active_mask.store(servicer.active_mask, Ordering::Release);
         self.stuck_mask.store(servicer.stuck_mask, Ordering::Release);
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
-        {
+        if prev_gen != runtime_gen {
             let _mmu_guard = self.lock_mmu_fault();
             self.pending_mmu_fault_w1c.store(0, Ordering::Release);
         }
@@ -10075,7 +10088,7 @@ impl LiveEngine {
                 Ok(fid) if !is_pri_fault_word(fid) => {
                     if fid != 0 {
                         wrote = true;
-                        if self.w1c_mmu_fault_units_checked(fid).is_err() {
+                        if self.w1c_mmu_fault_units_checked(fid, false).is_err() {
                             ok = false;
                         }
                     }
@@ -10301,7 +10314,7 @@ impl LiveEngine {
         if !capture_mmu_faults {
             match self.pci_read32_checked(0x259c) {
                 Ok(fid) if !is_pri_fault_word(fid) => {
-                    if fid != 0 && self.w1c_mmu_fault_units_checked(fid).is_err() {
+                    if fid != 0 && self.w1c_mmu_fault_units_checked(fid, false).is_err() {
                         pbdma_ok = false;
                     }
                 }
@@ -12258,7 +12271,6 @@ impl LiveEngine {
         register_golden_scratch(self.pci, 0);
         self.runtime_gen = NEXT_RUNTIME_GEN.fetch_add(1, Ordering::Relaxed);
         self.non_irq_retry_budget = 4;
-        self.reset_pending_mmu_fault_w1c();
         self.scrub_ce.active = false;
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
@@ -12268,6 +12280,7 @@ impl LiveEngine {
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
         self.disable_replayable_fault_buffer();
         self.disarm_pgraph_irq();
+        self.reset_pending_mmu_fault_w1c();
         let mut runlist_clean = self.used_runlists == 0 || (self.active && !self.pci.is_null());
         let mut scheduler_clean = true;
         let mut channels_clean = self.tracked_channels.is_empty();
@@ -13916,7 +13929,7 @@ impl LiveEngine {
                         let record = 0x2800 + (TRIGGER & 0x1f) * 0x10;
                         match self.read_pri_register(record) {
                             Some(inst) if is_recovering(u64::from(inst & 0x0fff_ffff) << 12) => {
-                                let _ = self.w1c_mmu_fault_units_checked(triggered_unit);
+                                let _ = self.w1c_mmu_fault_units_checked(triggered_unit, true);
                             }
                             Some(_) => {
                                 self.queue_pascal_mmu_faults();
@@ -13932,7 +13945,7 @@ impl LiveEngine {
                     break;
                 }
                 if fault_id != 0 {
-                    let _ = self.w1c_mmu_fault_units_checked(fault_id);
+                    let _ = self.w1c_mmu_fault_units_checked(fault_id, false);
                     break;
                 }
             }
@@ -14208,12 +14221,26 @@ impl LiveEngine {
     }
 
     #[inline(never)]
-    fn w1c_mmu_fault_units_checked(&self, units: u32) -> Result<(), NvStatus> {
+    fn w1c_mmu_fault_units_checked(
+        &self,
+        units: u32,
+        mark_pending_on_err: bool,
+    ) -> Result<(), NvStatus> {
         let _mmu_guard = self.irq_ctx().map(|ctx| ctx.lock_mmu_fault());
-        self.pci_write32_checked(0x259c, units)?;
-        self.pending_mmu_fault_w1c_ref()
-            .fetch_and(!units, Ordering::AcqRel);
-        Ok(())
+        match self.pci_write32_checked(0x259c, units) {
+            Ok(()) => {
+                self.pending_mmu_fault_w1c_ref()
+                    .fetch_and(!units, Ordering::AcqRel);
+                Ok(())
+            }
+            Err(err) => {
+                if mark_pending_on_err {
+                    self.pending_mmu_fault_w1c_ref()
+                        .fetch_or(units, Ordering::AcqRel);
+                }
+                Err(err)
+            }
+        }
     }
     #[inline(never)]
     fn queue_pascal_mmu_faults(&self) -> u32 {
