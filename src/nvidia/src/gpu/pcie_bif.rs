@@ -180,7 +180,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     req_gen: u32,
     device_max: PcieSpeed,
     upstream_raw: u32,
-    get_upstream_tls: impl FnOnce() -> u32,
+    get_upstream_tls: impl FnOnce() -> i32,
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     io: &mut R,
     delay_us: impl FnMut(u32),
@@ -199,7 +199,11 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     if before >= effective {
         return Some((before, effective, before));
     }
-    let prev_upstream = get_upstream_tls();
+    let prev_upstream_raw = get_upstream_tls();
+    if prev_upstream_raw < 0 {
+        return None;
+    }
+    let prev_upstream = prev_upstream_raw as u32;
     let set_rc = set_upstream_tls(effective as u32);
     match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
         Ok((before, after)) => Some((before, effective, after)),
@@ -401,6 +405,20 @@ pub fn resolve_legacy_bif_max_speed<R: RegisterIo>(
     Ok(hw_max.min(resolve_upstream_max_speed(upstream_raw, hw_max)))
 }
 
+fn poll_settled_link_speed<R: RegisterIo>(
+    io: &mut R,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<PcieSpeed, NvStatus> {
+    for _ in 0..200 {
+        let st = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
+        if (st & LINK_STATUS_TRAINING_BIT) == 0 {
+            return PcieSpeed::from_raw(((st >> 16) & 0xf) as u8).ok_or(NvStatus(0x56));
+        }
+        delay_us(250);
+    }
+    Err(NvStatus(0x65))
+}
+
 fn poll_xp_link_config_idle<R: RegisterIo>(
     io: &mut R,
     delay_us: &mut impl FnMut(u32),
@@ -439,7 +457,6 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
     let mut wrote_88150 = false;
     let mut wrote_8b8c0 = false;
     let mut programmed_cfg0_width: Option<u32> = None;
-    let mut observed = before;
 
     let res = (|| -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
         // `_nv017318rm` (`OBJBIF+0x528`) sets ASPM disable bits `0x180` in `0x88150`
@@ -476,10 +493,10 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
             io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
             poll_xp_link_config_idle(io, delay_us)?;
             let st = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
-            if is_valid_bar0_reg(st) {
-                observed = PcieSpeed::from_raw(((st >> 16) & 0xf) as u8).unwrap_or(before);
-                if observed == target && (st & LINK_STATUS_TRAINING_BIT) == 0 {
-                    return Ok((before, observed));
+            if is_valid_bar0_reg(st) && (st & LINK_STATUS_TRAINING_BIT) == 0 {
+                let after = PcieSpeed::from_raw(((st >> 16) & 0xf) as u8).unwrap_or(before);
+                if after == target {
+                    return Ok((before, after));
                 }
             }
             delay_us(1_000);
@@ -489,13 +506,14 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
 
     let mut cleanup_err: Option<NvStatus> = None;
     if res.is_err() {
-        let restore_rate = match read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
-            Ok(st) => PcieSpeed::from_raw(((st >> 16) & 0xf) as u8).unwrap_or(observed),
-            Err(_) => observed,
-        };
         if let Some(orig_width_bits) = programmed_cfg0_width {
-            if let Err(err) = restore_xp_cfg0_rate_idle(io, restore_rate, orig_width_bits) {
-                update_cleanup_err(&mut cleanup_err, err);
+            match poll_settled_link_speed(io, delay_us) {
+                Ok(restore_rate) => {
+                    if let Err(err) = restore_xp_cfg0_rate_idle(io, restore_rate, orig_width_bits) {
+                        update_cleanup_err(&mut cleanup_err, err);
+                    }
+                }
+                Err(err) => update_cleanup_err(&mut cleanup_err, err),
             }
         }
     }
@@ -552,7 +570,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
 pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
     chip: LegacyBifChip,
     upstream_raw: u32,
-    get_upstream_tls: impl FnOnce() -> u32,
+    get_upstream_tls: impl FnOnce() -> i32,
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     io: &mut R,
     mut delay_us: impl FnMut(u32),
@@ -561,11 +579,7 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
     if target < PcieSpeed::Gen2 {
         return Ok(None);
     }
-    let bif = PcieBifState::new(target);
-    let before = bif
-        .read_link_status(io)
-        .map_err(LegacyBifError::primary)?
-        .speed;
+    let mut before = poll_settled_link_speed(io, &mut delay_us).map_err(LegacyBifError::primary)?;
 
     let (mut s_8c300, mut s_2241c, mut s_8841c, mut s_lcs2, mut s_cya0) =
         (None, None, None, None, None);
@@ -606,7 +620,11 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         let cfg0_old = if (cfg0_cur & 0x1f) == 0 {
             cfg0_cur
         } else {
-            poll_xp_link_config_idle(io, &mut delay_us)?
+            let idle = poll_xp_link_config_idle(io, &mut delay_us)?;
+            // Refresh settled link status after waiting on an in-flight CFG0 directive so
+            // both `cfg0_new` and the `before >= target` fast path reflect post-wait state.
+            before = poll_settled_link_speed(io, &mut delay_us)?;
+            idle
         };
         let cfg0_new = (cfg0_old & !0x000c_0000) | pascal_link_rate_bits(before);
         if cfg0_new != cfg0_old {
@@ -664,7 +682,16 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         return Ok(Some((before, target, before)));
     }
 
-    let prev_upstream = get_upstream_tls();
+    let prev_upstream_raw = get_upstream_tls();
+    if prev_upstream_raw < 0 {
+        let mut cleanup_status = None;
+        rollback_prereqs!(io, true, &mut cleanup_status);
+        return Err(LegacyBifError {
+            status: NvStatus(0x56),
+            cleanup_status,
+        });
+    }
+    let prev_upstream = prev_upstream_raw as u32;
     let raised_upstream = (1..=5).contains(&prev_upstream) && prev_upstream < target as u32;
     if raised_upstream && set_upstream_tls(target as u32) != 0 {
         let mut cleanup_status = None;
@@ -1168,7 +1195,7 @@ mod tests {
         };
         let mut upstream_tls = 1u32;
         let mut writes = 0u32;
-        let init_tls = upstream_tls;
+        let init_tls = upstream_tls as i32;
         let res = apply_pcie_gen_override_with_upstream(
             258,
             PcieSpeed::Gen3,
@@ -1222,7 +1249,7 @@ mod tests {
             lcs2: 1,
         };
         let mut bridge_tls = 1u32;
-        let init_bridge = bridge_tls;
+        let init_bridge = bridge_tls as i32;
         let res = apply_pcie_gen_override_with_upstream(
             3,
             PcieSpeed::Gen3,
@@ -1245,7 +1272,7 @@ mod tests {
             lcs2: 1,
         };
         let mut ok_bridge_tls = 1u32;
-        let init_ok_bridge = ok_bridge_tls;
+        let init_ok_bridge = ok_bridge_tls as i32;
         let res = apply_pcie_gen_override_with_upstream(
             3,
             PcieSpeed::Gen3,
@@ -1634,7 +1661,7 @@ mod tests {
         //    leaves upstream Gen4 TLS untouched, triggers `0x8c040`, and restores ASPM & `0x8b8c0`.
         let mut p4 = LegacyBifMock::pascal_p4_gen1();
         let mut upstream_tls = 4u32;
-        let init_upstream = upstream_tls;
+        let init_upstream = upstream_tls as i32;
         let mut upstream_writes = 0u32;
         let res = apply_legacy_bif_link_speed_with_upstream(
             LegacyBifChip::Gp102ToGp104,
@@ -1729,7 +1756,7 @@ mod tests {
         };
         gen2_x8.promote_on_trigger = Some(2);
         let mut gen2_tls = 1u32;
-        let init_gen2_tls = gen2_tls;
+        let init_gen2_tls = gen2_tls as i32;
         let res2 = apply_legacy_bif_link_speed_with_upstream(
             LegacyBifChip::Gp102ToGp104,
             2,
@@ -1754,7 +1781,7 @@ mod tests {
         let mut fail = LegacyBifMock::pascal_p4_gen1();
         fail.promote_on_trigger = None;
         let mut fail_tls = 1u32;
-        let init_fail_tls = fail_tls;
+        let init_fail_tls = fail_tls as i32;
         let res_fail = apply_legacy_bif_link_speed_with_upstream(
             LegacyBifChip::Gp102ToGp104,
             3,
@@ -1781,7 +1808,7 @@ mod tests {
         let mut busy = LegacyBifMock::pascal_p4_gen1();
         busy.keep_cfg0_busy = true;
         let mut busy_tls = 1u32;
-        let init_busy_tls = busy_tls;
+        let init_busy_tls = busy_tls as i32;
         let res_busy = apply_legacy_bif_link_speed_with_upstream(
             LegacyBifChip::Gp102ToGp104,
             3,
@@ -1857,7 +1884,7 @@ mod tests {
         let mut aspm_restore_fail = LegacyBifMock::pascal_p4_gen1();
         aspm_restore_fail.fail_write_offset = Some((NV_XVE_LINK_CONTROL_STATUS, 1));
         let mut tls_after_ok = 1u32;
-        let init_tls_after_ok = tls_after_ok;
+        let init_tls_after_ok = tls_after_ok as i32;
         let res_aspm = apply_legacy_bif_link_speed_with_upstream(
             LegacyBifChip::Gp102ToGp104,
             4,
@@ -2194,5 +2221,167 @@ mod tests {
         assert_eq!(transient.inner.triggers, 11);
         assert_eq!(transient.inner.r88484, 0);
         assert_eq!(transient.inner.lcs2 & 0xf, 1);
+
+        // 18. CodeRabbit minor regressions on settled rollback/entry status & upstream TLS read errors:
+        //   (a) Failed training whose last loop sample saw transient Gen3 (`TRAINING_BIT` set) must
+        //       wait for settled Gen1 before writing cleanup CFG0 rate, and report cleanup timeout
+        //       `0x65` if training never settles.
+        struct TransientThenSettledGen1Io {
+            inner: LegacyBifMock,
+            in_cleanup_polls_left: u32,
+        }
+        impl RegisterIo for TransientThenSettledGen1Io {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS && self.inner.triggers > 0 {
+                    if self.in_cleanup_polls_left > 0 {
+                        self.in_cleanup_polls_left -= 1;
+                        return Ok((16 << 20) | LINK_STATUS_TRAINING_BIT | (3 << 16));
+                    }
+                    if self.inner.triggers < 11 {
+                        return Ok((16 << 20) | LINK_STATUS_TRAINING_BIT | (3 << 16));
+                    }
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut rollback_settle_mock = LegacyBifMock::pascal_p4_gen1();
+        rollback_settle_mock.promote_on_trigger = None;
+        let mut rollback_settle = TransientThenSettledGen1Io {
+            inner: rollback_settle_mock,
+            in_cleanup_polls_left: 2,
+        };
+        let res_rollback_settle = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            4,
+            || 4,
+            |_| 0,
+            &mut rollback_settle,
+            |_| {},
+        );
+        assert_eq!(
+            res_rollback_settle,
+            Err(LegacyBifError::primary(NvStatus(0xffff)))
+        );
+        assert_eq!((rollback_settle.inner.cfg0 >> 18) & 0x3, 2); // settled Gen1 rate
+
+        let mut stuck_train_mock = LegacyBifMock::pascal_p4_gen1();
+        stuck_train_mock.promote_on_trigger = None;
+        let mut stuck_train = TransientThenSettledGen1Io {
+            inner: stuck_train_mock,
+            in_cleanup_polls_left: 250,
+        };
+        let res_stuck_train = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            4,
+            || 4,
+            |_| 0,
+            &mut stuck_train,
+            |_| {},
+        );
+        assert_eq!(
+            res_stuck_train,
+            Err(LegacyBifError {
+                status: NvStatus(0xffff),
+                cleanup_status: Some(NvStatus(0x65)),
+            })
+        );
+
+        //   (b) Entry training / CFG0-wait speed fallback from transient Gen3 to settled Gen1 must
+        //       not take the `before >= target` no-op shortcut, and must train to Gen3.
+        struct StaleEntryAndCfg0FallbackIo {
+            inner: LegacyBifMock,
+            entry_training_polls: u32,
+            cfg0_busy_polls: u32,
+            fallback_to_gen1_once_idle: bool,
+        }
+        impl RegisterIo for StaleEntryAndCfg0FallbackIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS && self.inner.triggers == 0 {
+                    if self.entry_training_polls > 0 {
+                        self.entry_training_polls -= 1;
+                        return Ok((16 << 20) | LINK_STATUS_TRAINING_BIT | (3 << 16));
+                    }
+                    if self.fallback_to_gen1_once_idle && self.cfg0_busy_polls > 0 {
+                        return Ok((16 << 20) | (3 << 16)); // settled Gen3 before CFG0 finishes
+                    }
+                }
+                if offset == NV_XP_PL_LINK_CONFIG_0 && self.cfg0_busy_polls > 0 {
+                    self.cfg0_busy_polls -= 1;
+                    return Ok(self.inner.cfg0 | 0x1);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut stale_entry = StaleEntryAndCfg0FallbackIo {
+            inner: LegacyBifMock::pascal_p4_gen1(),
+            entry_training_polls: 2,
+            cfg0_busy_polls: 2,
+            fallback_to_gen1_once_idle: true,
+        };
+        let res_stale_entry = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            4,
+            || 4,
+            |_| 0,
+            &mut stale_entry,
+            |_| {},
+        );
+        assert_eq!(
+            res_stale_entry,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert_eq!(stale_entry.inner.triggers, 1);
+
+        //   (c) Upstream TLS read error (`< 0`) fails before modifying upstream TLS or training
+        //       and rolls back prerequisites (plus returns `None` on override path).
+        let mut upstream_read_fail = LegacyBifMock::pascal_p4_gen1();
+        let mut upstream_set_called = false;
+        let res_tls_read_fail = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            4,
+            || -5,
+            |_| {
+                upstream_set_called = true;
+                0
+            },
+            &mut upstream_read_fail,
+            |_| {},
+        );
+        assert_eq!(
+            res_tls_read_fail,
+            Err(LegacyBifError::primary(NvStatus(0x56)))
+        );
+        assert!(!upstream_set_called);
+        assert_eq!(upstream_read_fail.triggers, 0);
+        assert_eq!(upstream_read_fail.r8c300, 0x10);
+        assert_eq!(upstream_read_fail.r88484, 0);
+
+        let mut override_regs = MockBifRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+        };
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                3,
+                PcieSpeed::Gen3,
+                4,
+                || -5,
+                |_| {
+                    upstream_set_called = true;
+                    0
+                },
+                &mut override_regs,
+                |_| {},
+            ),
+            None
+        );
+        assert!(!upstream_set_called);
+        assert_eq!(override_regs.lcs2, 1);
     }
 }
