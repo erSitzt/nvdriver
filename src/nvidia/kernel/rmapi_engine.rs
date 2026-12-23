@@ -563,6 +563,7 @@ struct LiveIrqContext {
     active_mask: AtomicU32,
     stuck_mask: AtomicU32,
     total_serviced: AtomicU32,
+    mmu_fault_w1c_cleared: AtomicU32,
 }
 
 impl LiveIrqContext {
@@ -580,6 +581,7 @@ impl LiveIrqContext {
             active_mask: AtomicU32::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             stuck_mask: AtomicU32::new(0),
             total_serviced: AtomicU32::new(0),
+            mmu_fault_w1c_cleared: AtomicU32::new(0),
         }
     }
 
@@ -612,6 +614,7 @@ impl LiveIrqContext {
         self.stuck_mask.store(servicer.stuck_mask, Ordering::Release);
         self.total_serviced
             .store(servicer.total_serviced, Ordering::Release);
+        self.mmu_fault_w1c_cleared.store(0, Ordering::Release);
         self.pci.store(pci, Ordering::Release);
     }
 
@@ -772,6 +775,9 @@ impl LiveIrqContext {
                                 if queued != 0 {
                                     if io.write32(0x259c, queued).is_err() {
                                         mmu_fault_stalled = true;
+                                    } else {
+                                        self.mmu_fault_w1c_cleared
+                                            .fetch_or(queued, Ordering::AcqRel);
                                     }
                                 } else {
                                     mmu_fault_stalled = true;
@@ -10037,6 +10043,8 @@ impl LiveEngine {
                         wrote = true;
                         if self.pci_write32_checked(0x259c, fid).is_err() {
                             ok = false;
+                        } else {
+                            self.pending_mmu_fault_w1c.fetch_and(!fid, Ordering::AcqRel);
                         }
                     }
                 }
@@ -10261,8 +10269,12 @@ impl LiveEngine {
         if !capture_mmu_faults {
             match self.pci_read32_checked(0x259c) {
                 Ok(fid) if !is_pri_fault_word(fid) => {
-                    if fid != 0 && self.pci_write32_checked(0x259c, fid).is_err() {
-                        pbdma_ok = false;
+                    if fid != 0 {
+                        if self.pci_write32_checked(0x259c, fid).is_err() {
+                            pbdma_ok = false;
+                        } else {
+                            self.pending_mmu_fault_w1c.fetch_and(!fid, Ordering::AcqRel);
+                        }
                     }
                 }
                 _ => {
@@ -13877,6 +13889,8 @@ impl LiveEngine {
                         match self.read_pri_register(record) {
                             Some(inst) if is_recovering(u64::from(inst & 0x0fff_ffff) << 12) => {
                                 self.wr32(0x259c, triggered_unit);
+                                self.pending_mmu_fault_w1c
+                                    .fetch_and(!triggered_unit, Ordering::AcqRel);
                             }
                             Some(_) => {
                                 self.queue_pascal_mmu_faults();
@@ -13893,6 +13907,8 @@ impl LiveEngine {
                 }
                 if fault_id != 0 {
                     self.wr32(0x259c, fault_id);
+                    self.pending_mmu_fault_w1c
+                        .fetch_and(!fault_id, Ordering::AcqRel);
                     break;
                 }
             }
@@ -14155,7 +14171,18 @@ impl LiveEngine {
             return 0;
         }
         // Units already scheduled for RC whose prior 0x259c W1C clear failed: retry
-        // only the W1C clear without scheduling duplicate RC requests.
+        // only the W1C clear without scheduling duplicate RC requests. Drain any units
+        // cleared by the Maxwell IRQ thread since the last check so a subsequent fault
+        // on the same unit is never suppressed.
+        if usize::from(self.irq_ctx_slot) < LIVE_IRQ_CONTEXTS.len() {
+            let irq_cleared = LIVE_IRQ_CONTEXTS[usize::from(self.irq_ctx_slot)]
+                .mmu_fault_w1c_cleared
+                .swap(0, Ordering::AcqRel);
+            if irq_cleared != 0 {
+                self.pending_mmu_fault_w1c
+                    .fetch_and(!irq_cleared, Ordering::AcqRel);
+            }
+        }
         let already_queued = self.pending_mmu_fault_w1c.load(Ordering::Acquire) & units;
         let to_queue = units & !already_queued;
         let mut newly_queued = 0u32;
@@ -17400,6 +17427,16 @@ impl LiveEnginePool {
             engine.pci = core::ptr::null_mut();
             if !restored {
                 return Err(-16);
+            }
+            if engine.arch_mode.is_maxwell() {
+                crate::evo_display::set_engine_bar1_userd_retained(engine.gpu_id, false);
+                #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+                if unsafe { crate::evo_display::has_retained_bar1_binding(engine.gpu_id) } {
+                    unsafe { crate::evo_display::unregister_pre_gsp_display(engine.gpu_id) };
+                    if unsafe { crate::evo_display::has_retained_bar1_binding(engine.gpu_id) } {
+                        return Err(-16);
+                    }
+                }
             }
             engine.pascal_userd_bar1 = None;
             if core::mem::take(&mut engine.uvm_lifetime) != 0 {
