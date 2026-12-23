@@ -10178,16 +10178,20 @@ impl LiveEngine {
         let mut ok = true;
         let mut wrote = false;
         match self.pci_read32_checked(0x10_0e60) {
-            Ok(fstat) if !is_pri_fault_word(fstat) => {
+            Ok(u32::MAX) | Err(_) => {
+                ok = false;
+            }
+            Ok(fstat) if self.arch_mode.is_maxwell() && is_pri_fault_word(fstat) => {
+                // GM107 has no NV_PFB_PRI_MMU_FAULT_STATUS (0x100e60) and reads a PRI-fault word
+                // (e.g. 0xbadf1100); treat it as absent rather than a latched fault or failed drain.
+            }
+            Ok(fstat) => {
                 if fstat != 0 {
                     wrote = true;
                     if self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
                         ok = false;
                     }
                 }
-            }
-            _ => {
-                ok = false;
             }
         }
         if self.arch_mode.is_pascal() || self.arch_mode.is_maxwell() {
@@ -10283,7 +10287,8 @@ impl LiveEngine {
             },
         };
         if self.arch_mode.is_maxwell() {
-            for p in 0..pbdma_count {
+            let maxwell_pbdma_count = pbdma_count.min(self.pending_pbdma_w1c_i0.len() as u32);
+            for p in 0..maxwell_pbdma_count {
                 let base = 0x4_0000 + p * 0x2000;
                 let idx = p as usize;
                 let _fault_guard = self.irq_ctx().map(|ctx| ctx.lock_mmu_fault());
@@ -10475,17 +10480,17 @@ impl LiveEngine {
             pbdma_ok = false;
         }
         match self.pci_read32_checked(0x10_0e60) {
-            Ok(fstat) if !is_pri_fault_word(fstat) => {
-                if fstat != 0 && self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
-                    pbdma_ok = false;
-                }
+            Ok(u32::MAX) | Err(_) => {
+                pbdma_ok = false;
             }
-            Ok(fstat) if self.arch_mode.is_maxwell() && fstat != u32::MAX => {
+            Ok(fstat) if self.arch_mode.is_maxwell() && is_pri_fault_word(fstat) => {
                 // GM107 has no NV_PFB_PRI_MMU_FAULT_STATUS (0x100e60) and reads a PRI-fault word
                 // (e.g. 0xbadf1100); treat it as absent rather than a latched fault or failed drain.
             }
-            _ => {
-                pbdma_ok = false;
+            Ok(fstat) => {
+                if fstat != 0 && self.pci_write32_checked(0x10_0e60, 0x8000_0000).is_err() {
+                    pbdma_ok = false;
+                }
             }
         }
         if !capture_mmu_faults {
