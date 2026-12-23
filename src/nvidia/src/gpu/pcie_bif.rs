@@ -224,18 +224,25 @@ fn update_reg_saved<R: RegisterIo>(
     let old = io.read32(offset)?;
     let new = (old & !clear) | set;
     if new != old {
+        io.write32(offset, new)?;
         if saved.is_none() {
             *saved = Some(old);
         }
-        io.write32(offset, new)?;
     }
     Ok(new)
 }
 
 #[inline(never)]
-fn restore_if_modified<R: RegisterIo>(io: &mut R, reg: u32, orig: Option<u32>) {
+fn restore_if_modified<R: RegisterIo>(
+    io: &mut R,
+    reg: u32,
+    orig: Option<u32>,
+    cleanup_err: &mut Option<NvStatus>,
+) {
     if let Some(v) = orig {
-        let _ = io.write32(reg, v);
+        if let Err(err) = io.write32(reg, v) {
+            update_cleanup_err(cleanup_err, err);
+        }
     }
 }
 
@@ -380,7 +387,7 @@ fn poll_xp_link_config_idle<R: RegisterIo>(
 ) -> Result<u32, NvStatus> {
     for _ in 0..200 {
         let val = io.read32(NV_XP_PL_LINK_CONFIG_0)?;
-        if val != u32::MAX && (val & 0x1f) == 0 {
+        if val != u32::MAX && (val >> 20) != 0xbad && (val & 0x1f) == 0 {
             return Ok(val);
         }
         delay_us(250);
@@ -575,10 +582,14 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         )?;
         let cya0_target = ((target as u32) & 0xf) << 16;
         update_reg_saved(io, NV_XP_PL_CYA_0, 0x000f_0000, cya0_target, &mut s_cya0)?;
-        // `_nv017281rm` (`0x105fe9`): clears `0x0080_0001` in `NV_XP_PL_CYA_1` (`0x8c2c0`).
-        // `_nv017786rm` (`0x109580`, bound at `+0x2f8`): clears `[22:20]` (`0x0070_0000`).
-        update_reg_saved(io, NV_XP_PL_CYA_1, 0x0080_0001, 0, &mut s_cya1)?;
-        update_reg_saved(io, NV_XP_PL_CYA_1, 0x0070_0000, 0, &mut s_cya1)?;
+        // `_nv017281rm`: Gen3 clears `0x0080_0001` then calls `_nv017786rm` (`0x0070_0000`);
+        // Gen2 (`!mode_b`) sets `0x0080_0000` (bit 23) and skips `_nv017786rm`.
+        if target >= PcieSpeed::Gen3 {
+            update_reg_saved(io, NV_XP_PL_CYA_1, 0x0080_0001, 0, &mut s_cya1)?;
+            update_reg_saved(io, NV_XP_PL_CYA_1, 0x0070_0000, 0, &mut s_cya1)?;
+        } else {
+            update_reg_saved(io, NV_XP_PL_CYA_1, 0, 0x0080_0000, &mut s_cya1)?;
+        }
         update_reg_saved(
             io,
             NV_XP_PL_LINK_CONFIG_0,
@@ -606,27 +617,31 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         Ok(())
     })();
     macro_rules! rollback_prereqs {
-        ($io:expr, $restore_cfg0:expr) => {{
-            restore_if_modified($io, NV_XVE_PRIV_XV_0, s_88150);
-            restore_if_modified($io, NV_XVE_DEVICE_CONTROL_STATUS, s_88080);
-            restore_if_modified($io, NV_XVE_PRIV_MISC_2, s_88484);
-            restore_if_modified($io, NV_XVE_PRIV_XV_708, s_88708);
-            restore_if_modified($io, NV_XP_CYA_8C384, s_8c384);
-            restore_if_modified($io, NV_XP_CYA_8B940, s_8b940);
+        ($io:expr, $restore_cfg0:expr, $cleanup_err:expr) => {{
+            restore_if_modified($io, NV_XVE_PRIV_XV_0, s_88150, $cleanup_err);
+            restore_if_modified($io, NV_XVE_DEVICE_CONTROL_STATUS, s_88080, $cleanup_err);
+            restore_if_modified($io, NV_XVE_PRIV_MISC_2, s_88484, $cleanup_err);
+            restore_if_modified($io, NV_XVE_PRIV_XV_708, s_88708, $cleanup_err);
+            restore_if_modified($io, NV_XP_CYA_8C384, s_8c384, $cleanup_err);
+            restore_if_modified($io, NV_XP_CYA_8B940, s_8b940, $cleanup_err);
             if $restore_cfg0 {
-                restore_if_modified($io, NV_XP_PL_LINK_CONFIG_0, s_cfg0);
+                restore_if_modified($io, NV_XP_PL_LINK_CONFIG_0, s_cfg0, $cleanup_err);
             }
-            restore_if_modified($io, NV_XP_PL_CYA_1, s_cya1);
-            restore_if_modified($io, NV_XP_PL_CYA_0, s_cya0);
-            restore_if_modified($io, NV_XVE_LINK_CONTROL_STATUS_2, s_lcs2);
-            restore_if_modified($io, NV_XVE_PRIV_MISC_1, s_8841c);
-            restore_if_modified($io, NV_THERM_PCIE_GEN_CTRL, s_2241c);
-            restore_if_modified($io, NV_XP_CYA_8C300, s_8c300);
+            restore_if_modified($io, NV_XP_PL_CYA_1, s_cya1, $cleanup_err);
+            restore_if_modified($io, NV_XP_PL_CYA_0, s_cya0, $cleanup_err);
+            restore_if_modified($io, NV_XVE_LINK_CONTROL_STATUS_2, s_lcs2, $cleanup_err);
+            restore_if_modified($io, NV_XVE_PRIV_MISC_1, s_8841c, $cleanup_err);
+            restore_if_modified($io, NV_THERM_PCIE_GEN_CTRL, s_2241c, $cleanup_err);
+            restore_if_modified($io, NV_XP_CYA_8C300, s_8c300, $cleanup_err);
         }};
     }
     if let Err(err) = prereq_res {
-        rollback_prereqs!(io, true);
-        return Err(LegacyBifError::primary(err));
+        let mut cleanup_status = None;
+        rollback_prereqs!(io, true, &mut cleanup_status);
+        return Err(LegacyBifError {
+            status: err,
+            cleanup_status,
+        });
     }
 
     if before >= target {
@@ -643,18 +658,20 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
 
     match trigger_pascal_xp_link_change(io, target, &mut delay_us) {
         Ok((b, after)) => Ok(Some((b, target, after))),
-        Err(err) => {
+        Err(mut err) => {
             let link_reached_target = bif
                 .read_link_status(io)
                 .ok()
                 .is_some_and(|st| st.speed >= target);
             if !link_reached_target {
-                if raised_upstream && set_rc == 0 {
-                    let _ = set_upstream_tls(prev_upstream);
+                let mut outer_cleanup = err.cleanup_status;
+                if raised_upstream && set_rc == 0 && set_upstream_tls(prev_upstream) != 0 {
+                    update_cleanup_err(&mut outer_cleanup, NvStatus(0x56));
                 }
                 // Preserve `cfg0`'s settled link-rate bits and idle directive rather than
                 // restoring an arbitrary pre-existing rate mismatch (e.g. Gen3 over Gen1).
-                rollback_prereqs!(io, false);
+                rollback_prereqs!(io, false, &mut outer_cleanup);
+                err.cleanup_status = outer_cleanup;
             }
             Err(err)
         }
@@ -1327,7 +1344,8 @@ mod tests {
             keep_cfg0_busy: bool,
             fail_read_offset: Option<u32>,
             fail_write_offset: Option<(u32, u32)>, // (offset, succeed_count_before_fail)
-            write_counts: [u32; 2],                // [0x8b8c0, 0x88088]
+            cfg0_bad_reads: u32,
+            write_counts: [u32; 3], // [0x8b8c0, 0x88088, 0x8c300]
             triggers: u32,
             saw_dl_mgr_safe_mode: bool,
         }
@@ -1355,7 +1373,8 @@ mod tests {
                     keep_cfg0_busy: false,
                     fail_read_offset: None,
                     fail_write_offset: None,
-                    write_counts: [0; 2],
+                    cfg0_bad_reads: 0,
+                    write_counts: [0; 3],
                     triggers: 0,
                     saw_dl_mgr_safe_mode: false,
                 }
@@ -1365,6 +1384,10 @@ mod tests {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 if self.fail_read_offset == Some(offset) {
                     return Err(NvStatus(0x56));
+                }
+                if offset == NV_XP_PL_LINK_CONFIG_0 && self.cfg0_bad_reads > 0 {
+                    self.cfg0_bad_reads -= 1;
+                    return Ok(0xbadf_5000);
                 }
                 Ok(match offset {
                     NV_THERM_PCIE_GEN_CTRL => self.r2241c,
@@ -1393,6 +1416,7 @@ mod tests {
                         let idx = match offset {
                             NV_XP_DL_MGR_0 => Some(0),
                             NV_XVE_LINK_CONTROL_STATUS => Some(1),
+                            NV_XP_CYA_8C300 => Some(2),
                             _ => None,
                         };
                         if let Some(i) = idx {
@@ -1604,6 +1628,7 @@ mod tests {
         //    0x8c040 rate=1 (0x40000) & width=x8 (0x400000).
         let mut gen2_x8 = LegacyBifMock {
             lcs: (8 << 20) | (1 << 16),
+            cya1: 0x0050_0001,
             ..LegacyBifMock::pascal_p4_gen1()
         };
         gen2_x8.promote_on_trigger = Some(2);
@@ -1626,7 +1651,7 @@ mod tests {
         );
         assert_eq!(gen2_tls, 2);
         assert_eq!(gen2_x8.r8841c & 0xc000_2000, 0xc000_0000);
-        assert_eq!(gen2_x8.cya1 & 0x00f0_2001, 0);
+        assert_eq!(gen2_x8.cya1, 0x00d0_0001);
         assert_eq!(gen2_x8.cfg0, 0x0044_5800);
 
         // 4. Failed link change restores prerequisites, `0x8c300`, LCS2, upstream TLS, ASPM, and `0x8b8c0`.
@@ -1770,6 +1795,64 @@ mod tests {
                 status: NvStatus(0xffff),
                 cleanup_status: Some(NvStatus(0x56)),
             })
+        );
+
+        // 10. Outer rollback failure (e.g. `0x8c300` or upstream bridge TLS) surfaces `cleanup_status`.
+        let mut outer_prereq_fail = LegacyBifMock::pascal_p4_gen1();
+        outer_prereq_fail.fail_write_offset = Some((NV_XP_CYA_8C300, 1));
+        outer_prereq_fail.fail_read_offset = Some(NV_XVE_DEVICE_CAPABILITY);
+        let res_outer_prereq = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            4,
+            || 4,
+            |_| 0,
+            &mut outer_prereq_fail,
+            |_| {},
+        );
+        assert_eq!(
+            res_outer_prereq,
+            Err(LegacyBifError {
+                status: NvStatus(0x56),
+                cleanup_status: Some(NvStatus(0x56)),
+            })
+        );
+
+        let mut bridge_restore_fail = LegacyBifMock::pascal_p4_gen1();
+        bridge_restore_fail.promote_on_trigger = None;
+        let mut bridge_tls = 1u32;
+        let mut bridge_calls = 0u32;
+        let res_bridge_fail = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 1,
+            |v| {
+                bridge_calls += 1;
+                if bridge_calls == 1 {
+                    bridge_tls = v;
+                    0
+                } else {
+                    -5
+                }
+            },
+            &mut bridge_restore_fail,
+            |_| {},
+        );
+        assert_eq!(
+            res_bridge_fail,
+            Err(LegacyBifError {
+                status: NvStatus(0xffff),
+                cleanup_status: Some(NvStatus(0x56)),
+            })
+        );
+        assert_eq!(bridge_tls, 3);
+        assert_eq!(bridge_restore_fail.r8c300, 0x10);
+
+        // 11. Idle poll rejects `0xbad`-prefixed reads with bits [4:0] clear instead of latching them.
+        let mut bad_poll = LegacyBifMock::pascal_p4_gen1();
+        bad_poll.cfg0_bad_reads = 200;
+        assert_eq!(
+            poll_xp_link_config_idle(&mut bad_poll, &mut |_| {}),
+            Err(NvStatus(0x65))
         );
     }
 }

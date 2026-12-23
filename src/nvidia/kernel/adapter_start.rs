@@ -1924,41 +1924,42 @@ impl stage::Services for StageOwner<'_> {
 }
 
 #[inline(never)]
-pub(crate) fn effective_pcie_gen_action(
+fn resolve_bdf_pcie_gen_with<T>(
     pci: *mut core::ffi::c_void,
-) -> nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction {
+    f: impl FnOnce(u32, &[u8], u16, u8, u8, u8) -> T,
+) -> T {
+    // SAFETY: `nv_rs_force_pcie_gen` atomically reads the module-level `force_pcie_gen` parameter.
     let global = unsafe { nv_rs_force_pcie_gen() };
     let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    // SAFETY: `pci` is the active device handle from `GpuLease`; the out-pointers are valid stack locals.
     if unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
         let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+        // SAFETY: `buf` provides 256 writable bytes and `nv_rs_force_pcie_gen_map_copy` returns
+        // the initialized byte count bounded by `cap` (`256`).
         let n = unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }
             .min(256);
         if n > 0 {
+            // SAFETY: `nv_rs_force_pcie_gen_map_copy` initialized the first `n` bytes of `buf`.
             let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
-            return nv_rs_core::gpu::pcie_bif::resolve_pcie_gen_action_for_bdf(
-                global, slice, domain, bus, dev, func,
-            );
+            return f(global, slice, domain, bus, dev, func);
         }
     }
-    nv_rs_core::gpu::pcie_bif::resolve_pcie_gen_action_for_bdf(global, &[], 0, 0, 0, 0)
+    f(global, &[], 0, 0, 0, 0)
+}
+
+#[inline(never)]
+pub(crate) fn effective_pcie_gen_action(
+    pci: *mut core::ffi::c_void,
+) -> nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction {
+    resolve_bdf_pcie_gen_with(
+        pci,
+        nv_rs_core::gpu::pcie_bif::resolve_pcie_gen_action_for_bdf,
+    )
 }
 
 #[inline(never)]
 pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
-    let global = unsafe { nv_rs_force_pcie_gen() };
-    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
-    if unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
-        let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
-        let n = unsafe { nv_rs_force_pcie_gen_map_copy(buf.as_mut_ptr().cast::<u8>(), 256) }
-            .min(256);
-        if n > 0 {
-            let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
-            return nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf(
-                global, slice, domain, bus, dev, func,
-            );
-        }
-    }
-    global
+    resolve_bdf_pcie_gen_with(pci, nv_rs_core::gpu::pcie_bif::effective_pcie_gen_for_bdf)
 }
 
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
@@ -2005,11 +2006,14 @@ fn apply_legacy_bif_pcie_gen<R: nv_rs_core::gpu::registers::RegisterIo>(
     )>,
     nv_rs_core::gpu::pcie_bif::LegacyBifError,
 > {
+    // SAFETY: `pci` is the active device handle from `GpuLease` during pre-GSP bring-up.
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
     nv_rs_core::gpu::pcie_bif::apply_legacy_bif_link_speed_with_upstream(
         nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id),
         upstream_raw,
+        // SAFETY: `pci` remains valid for the duration of `apply_legacy_bif_link_speed_with_upstream`.
         || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+        // SAFETY: `pci` remains valid for the duration of `apply_legacy_bif_link_speed_with_upstream`.
         |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
         io,
         delay_us,
@@ -2903,16 +2907,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // `_nv017281rm` + `_nv017105rm`) when `force_pcie_gen == 0` with no per-BDF opt-out.
     match effective_pcie_gen_action(pci) {
         nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::AutoLegacyBif => {
+            // SAFETY: `nv_rs_os_busy_us` and `nv_rs_bringup_note` are thread-safe kernel runtime
+            // helpers called with the valid `pci` handle from `GpuLease`.
             match apply_legacy_bif_pcie_gen(pci, profile.id, &mut guard, |us| unsafe {
                 nv_rs_os_busy_us(us)
             }) {
                 Ok(Some((before, target, after))) => {
                     let note =
                         ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
+                    // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies only immediate note words.
                     unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, note) };
                 }
                 Ok(None) => {}
                 Err(err) => {
+                    // SAFETY: `pci` is valid and `nv_rs_bringup_note` records immediate status diagnostics.
                     unsafe {
                         nv_rs_bringup_note(
                             pci,
@@ -2935,6 +2943,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
         }
