@@ -1076,7 +1076,11 @@ impl LiveIrqContext {
                         break;
                     }
                     let wrote = (0..2).any(|_| {
-                        io.write32(XVE_EOI, 0).is_ok() && io.write32(PMC_INTR_EN_0, 1).is_ok()
+                        io.write32(0x640, mask).is_ok()
+                            && io.write32(0x644, 0).is_ok()
+                            && io.write32(0x648, 0).is_ok()
+                            && io.write32(XVE_EOI, 0).is_ok()
+                            && io.write32(PMC_INTR_EN_0, 1).is_ok()
                     });
                     self.unlock_pmc();
                     rearmed = wrote;
@@ -3894,9 +3898,14 @@ impl LiveEngine {
         }
         if self.arch_mode.is_maxwell() {
             // Maxwell MMU v1 (64 KiB big pages): 2-level 40-bit VA, 14-bit PDE index = 16384 PDEs (128 KiB).
+            let saved_cursor = self.vram_cursor;
             let pde = self.alloc_vram(0x2_0000, 0x1000)?;
-            self.pramin_zero(pde, 0x2_0000);
-            self.flush_bus();
+            if self.pramin_zero_checked(pde, 0x2_0000).is_err()
+                || self.flush_bus_checked().is_err()
+            {
+                self.vram_cursor = saved_cursor;
+                return None;
+            }
             return Some((pde, pde));
         }
         // One block for the four levels: a full arena then takes nothing, where separate pages
@@ -5974,21 +5983,23 @@ impl LiveEngine {
                 // retire superseded UnmapClear records by exact leaf address or remapped VA range
                 // (covering both address-zero PDE-read-failure records and leaf-size changes such
                 // as a demoted 64 KiB big PTE whose address no longer matches small-PTE writes).
+                let old_ptes_slice = old_ptes.as_slice();
+                let matches_old_pte = |va: u64, pte_addr: u64| -> bool {
+                    pte_addr != 0
+                        && (va_base..va_end).contains(&va)
+                        && old_ptes_slice
+                            .get(((va - va_base) >> 12) as usize)
+                            .is_some_and(|e| e.pte_addr == pte_addr)
+                };
                 let prev_restores = self.failed_pte_restores.len();
                 self.failed_pte_restores.retain_unordered(|restore| {
                     !(restore.pdb == pdb
                         && ((restore.state == PteRecoveryState::MapRollback
-                            && old_ptes
-                                .as_slice()
-                                .iter()
-                                .any(|e| e.pte_addr == restore.pte_addr))
+                            && matches_old_pte(restore.va, restore.pte_addr))
                             || (restore.state == PteRecoveryState::UnmapClear
-                                && (old_ptes
-                                    .as_slice()
-                                    .iter()
-                                    .any(|e| e.pte_addr == restore.pte_addr)
-                                    || (restore.pde0 == 0
-                                        && (va_base..va_end).contains(&restore.va))))))
+                                && ((restore.pde0 == 0
+                                    && (va_base..va_end).contains(&restore.va))
+                                    || matches_old_pte(restore.va, restore.pte_addr)))))
                 });
                 let cleared_rollback = self.failed_pte_restores.len() < prev_restores;
                 let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
@@ -6277,21 +6288,23 @@ impl LiveEngine {
                 // retire superseded UnmapClear records by exact leaf address or remapped VA range
                 // (covering both address-zero PDE-read-failure records and leaf-size changes such
                 // as a demoted 64 KiB big PTE whose address no longer matches small-PTE writes).
+                let old_ptes_slice = old_ptes.as_slice();
+                let matches_old_pte = |va: u64, pte_addr: u64| -> bool {
+                    pte_addr != 0
+                        && (va_base..va_end).contains(&va)
+                        && old_ptes_slice
+                            .get(((va - va_base) >> 16) as usize)
+                            .is_some_and(|e| e.pte_addr == pte_addr)
+                };
                 let prev_restores = self.failed_pte_restores.len();
                 self.failed_pte_restores.retain_unordered(|restore| {
                     !(restore.pdb == pdb
                         && ((restore.state == PteRecoveryState::MapRollback
-                            && old_ptes
-                                .as_slice()
-                                .iter()
-                                .any(|e| e.pte_addr == restore.pte_addr))
+                            && matches_old_pte(restore.va, restore.pte_addr))
                             || (restore.state == PteRecoveryState::UnmapClear
-                                && (old_ptes
-                                    .as_slice()
-                                    .iter()
-                                    .any(|e| e.pte_addr == restore.pte_addr)
-                                    || (restore.pde0 == 0
-                                        && (va_base..va_end).contains(&restore.va))))))
+                                && ((restore.pde0 == 0
+                                    && (va_base..va_end).contains(&restore.va))
+                                    || matches_old_pte(restore.va, restore.pte_addr)))))
                 });
                 let cleared_rollback = self.failed_pte_restores.len() < prev_restores;
                 let _ = self.on_root_invalidation_confirmed(&[pdb], PdRetirement::AbandonedOnly);
