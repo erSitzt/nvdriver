@@ -1519,15 +1519,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
         }
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
-            if gpu_id != 0 && !crate::rmapi_node::uvm_hw_vas_supported(gpu_id) {
-                return NvStatus::NOT_SUPPORTED.0;
-            }
-        }
         match iface.address_space_create(device, va_base, va_size, enable_ats) {
             Ok((handle, info)) => {
                 if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
                     if gpu_id != 0 {
+                        if !crate::rmapi_node::uvm_hw_vas_supported(gpu_id) {
+                            let _ = iface.address_space_destroy(handle);
+                            return NvStatus::NOT_SUPPORTED.0;
+                        }
                         #[cfg(not(nv_rs_edu_guest))]
                         crate::rmapi_node::with_uvm_backing(|engines, _| {
                             let _ = engines.drain_pending_v1_vas_frees(
