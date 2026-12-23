@@ -2006,10 +2006,13 @@ fn apply_legacy_bif_pcie_gen<R: nv_rs_core::gpu::registers::RegisterIo>(
     )>,
     nv_rs_core::gpu::pcie_bif::LegacyBifError,
 > {
+    let Some(bif_chip) = nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id) else {
+        return Ok(None);
+    };
     // SAFETY: `pci` is the active device handle from `GpuLease` during pre-GSP bring-up.
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
     nv_rs_core::gpu::pcie_bif::apply_legacy_bif_link_speed_with_upstream(
-        nv_rs_core::gpu::pcie_bif::LegacyBifChip::from_chip_id(chip_id),
+        bif_chip,
         upstream_raw,
         // SAFETY: `pci` remains valid for the duration of `apply_legacy_bif_link_speed_with_upstream`.
         || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },

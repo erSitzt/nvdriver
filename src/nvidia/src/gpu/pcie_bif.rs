@@ -319,16 +319,17 @@ pub enum LegacyBifChip {
 }
 
 impl LegacyBifChip {
-    /// Maps a `ChipId` onto its stock `OBJBIF` HAL profile.
-    pub const fn from_chip_id(chip: crate::gpu::legacy_hal::chip::ChipId) -> Self {
+    /// Maps a pre-GSP Maxwell/Pascal `ChipId` onto its stock `OBJBIF` HAL profile (`None` for Kepler).
+    pub const fn from_chip_id(chip: crate::gpu::legacy_hal::chip::ChipId) -> Option<Self> {
         use crate::gpu::legacy_hal::chip::ChipId;
         match chip {
+            ChipId::Gk104 | ChipId::Gk106 | ChipId::Gk107 => None,
             ChipId::Gm107 | ChipId::Gm108 | ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206 => {
-                Self::Maxwell
+                Some(Self::Maxwell)
             }
-            ChipId::Gp100 => Self::Gp100,
-            ChipId::Gp102 | ChipId::Gp104 => Self::Gp102ToGp104,
-            ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => Self::Gp106ToGp108,
+            ChipId::Gp100 => Some(Self::Gp100),
+            ChipId::Gp102 | ChipId::Gp104 => Some(Self::Gp102ToGp104),
+            ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108 => Some(Self::Gp106ToGp108),
         }
     }
 
@@ -769,7 +770,7 @@ impl PcieBifState {
         delay_us: &mut impl FnMut(u32),
     ) -> Result<(), NvStatus> {
         for _ in 0..200 {
-            let st = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+            let st = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
             if (st & LINK_STATUS_TRAINING_BIT) == 0 {
                 return Ok(());
             }
@@ -785,14 +786,14 @@ impl PcieBifState {
         effective: PcieSpeed,
         mut delay_us: impl FnMut(u32),
     ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
-        let orig_lcs2 = io.read32(NV_XVE_LINK_CONTROL_STATUS_2)?;
+        let orig_lcs2 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS_2)?;
         io.write32(
             NV_XVE_LINK_CONTROL_STATUS_2,
             (orig_lcs2 & !0xf) | (effective as u32),
         )?;
         let mut retrain_triggered = false;
         let result = (|| {
-            let cur1 = io.read32(NV_XVE_LINK_CONTROL_STATUS)?;
+            let cur1 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
             io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
             retrain_triggered = true;
             Self::wait_for_link_training_clear(io, &mut delay_us)?;
@@ -802,9 +803,10 @@ impl PcieBifState {
         if result.is_err() {
             // Once the target write succeeds, restore the original target on
             // any subsequent error; issue a rollback retrain strobe only if
-            // restoring `orig_lcs2` succeeded and a retrain was already kicked off.
+            // restoring `orig_lcs2` succeeded, a retrain was already kicked
+            // off, and the rollback LCS read returns a valid BAR0 baseline.
             if io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2).is_ok() && retrain_triggered {
-                if let Ok(cur1) = io.read32(NV_XVE_LINK_CONTROL_STATUS) {
+                if let Ok(cur1) = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
                     let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT);
                 }
             }
@@ -841,9 +843,7 @@ impl PcieBifState {
         upstream_max: PcieSpeed,
         mut delay_us: impl FnMut(u32),
     ) -> Result<(PcieSpeed, PcieSpeed), (NvStatus, Option<PcieSpeed>)> {
-        let lcs0 = io
-            .read32(NV_XVE_LINK_CONTROL_STATUS)
-            .map_err(|st| (st, None))?;
+        let lcs0 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS).map_err(|st| (st, None))?;
         let entry_speed =
             PcieSpeed::from_raw(((lcs0 >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
         let effective = requested.min(self.max_speed).min(upstream_max);
@@ -1332,6 +1332,68 @@ mod tests {
         assert_eq!(err, Err((NvStatus(0x20), Some(PcieSpeed::Gen3))));
         assert_eq!(rf.lcs2_writes, 2);
         assert_eq!(rf.retrain_strobes, 1);
+
+        // 3. If post-strobe and rollback LCS reads return a `0xbad3_0000` sentinel while LCS2
+        //    restore succeeds, preserve LCS2 restoration and the primary sentinel error (`0x56`)
+        //    but skip the rollback strobe so `0xbad3_0020` is never written.
+        struct RollbackSentinelRegs {
+            lcs: u32,
+            lcs2: u32,
+            lcs2_writes: u32,
+            retrain_strobes: u32,
+            saw_sentinel_write: bool,
+        }
+        impl RegisterIo for RollbackSentinelRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.retrain_strobes > 0 {
+                            return Ok(0xbad3_0000);
+                        }
+                        Ok(self.lcs)
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2_writes += 1;
+                        self.lcs2 = value;
+                        Ok(())
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if (value >> 20) == 0xbad {
+                            self.saw_sentinel_write = true;
+                        }
+                        if (value & LINK_CTRL_RETRAIN_BIT) != 0 {
+                            self.retrain_strobes += 1;
+                        }
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
+        let mut rsr = RollbackSentinelRegs {
+            lcs: 1 << 16,
+            lcs2: 1,
+            lcs2_writes: 0,
+            retrain_strobes: 0,
+            saw_sentinel_write: false,
+        };
+        let err_sentinel = bif.transition_link_speed_with_retrain_tracked(
+            &mut rsr,
+            PcieSpeed::Gen3,
+            PcieSpeed::Gen3,
+            |_| {},
+        );
+        assert_eq!(err_sentinel, Err((NvStatus(0x56), Some(PcieSpeed::Gen1))));
+        assert_eq!(rsr.lcs2_writes, 2);
+        assert_eq!(rsr.lcs2 & 0xf, 1);
+        assert_eq!(rsr.retrain_strobes, 1);
+        assert!(!rsr.saw_sentinel_write);
     }
 
     #[test]
