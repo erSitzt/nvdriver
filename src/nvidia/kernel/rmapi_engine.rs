@@ -569,6 +569,7 @@ struct LiveIrqContext {
     pending_mmu_fault_w1c: AtomicU32,
     pending_pbdma_w1c_i0: [AtomicU32; 3],
     pending_pbdma_w1c_i1: [AtomicU32; 3],
+    pending_ctxsw_timeout_ack: AtomicBool,
 }
 
 struct MmuFaultLockGuard<'a>(&'a AtomicBool);
@@ -598,6 +599,7 @@ impl LiveIrqContext {
             pending_mmu_fault_w1c: AtomicU32::new(0),
             pending_pbdma_w1c_i0: [const { AtomicU32::new(0) }; 3],
             pending_pbdma_w1c_i1: [const { AtomicU32::new(0) }; 3],
+            pending_ctxsw_timeout_ack: AtomicBool::new(false),
         }
     }
 
@@ -667,6 +669,7 @@ impl LiveIrqContext {
         if prev_gen != runtime_gen {
             let _mmu_guard = self.lock_mmu_fault();
             self.pending_mmu_fault_w1c.store(0, Ordering::Release);
+            self.pending_ctxsw_timeout_ack.store(false, Ordering::Release);
             for p in 0..3 {
                 self.pending_pbdma_w1c_i0[p].store(0, Ordering::Release);
                 self.pending_pbdma_w1c_i1[p].store(0, Ordering::Release);
@@ -898,34 +901,52 @@ impl LiveIrqContext {
                         }
                         // Check PFIFO_INTR_SCHED_ERROR (bit 8) before clearing so a hung
                         // Maxwell context switch raises Xid 31 / RC recovery just like GV100.
-                        if (fifo & 0x0000_0100) != 0 {
-                            let sched_err = rd(&mut io, PFIFO_INTR_SCHED_ERROR);
-                            if is_pri_fault_word(sched_err) {
-                                ack_fifo &= !0x0000_0100;
-                            } else if (sched_err & 0xff) == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT {
-                                if !batch.can_accept() {
+                        let mut ctxsw_recorded_or_pending = false;
+                        {
+                            let _mmu_guard = self.lock_mmu_fault();
+                            if (fifo & 0x0000_0100) == 0 {
+                                self.pending_ctxsw_timeout_ack.store(false, Ordering::Release);
+                            } else if self.pending_ctxsw_timeout_ack.load(Ordering::Acquire) {
+                                ctxsw_recorded_or_pending = true;
+                            } else {
+                                let sched_err = rd(&mut io, PFIFO_INTR_SCHED_ERROR);
+                                if is_pri_fault_word(sched_err) {
                                     ack_fifo &= !0x0000_0100;
-                                    batch_full = true;
-                                } else {
-                                    let cur_ctx = rd(&mut io, FECS_CURRENT_CTX);
-                                    if is_pri_fault_word(cur_ctx) {
-                                        // Cannot distinguish a hung channel from an idle
-                                        // context on a PRI-faulted FECS_CURRENT_CTX read;
-                                        // leave bit 8 pending for bounded retry instead of
-                                        // acknowledging without RC recovery.
+                                } else if (sched_err & 0xff) == PFIFO_SCHED_ERROR_CTXSW_TIMEOUT {
+                                    if !batch.can_accept() {
                                         ack_fifo &= !0x0000_0100;
+                                        batch_full = true;
                                     } else {
-                                        let summary = PgraphExceptionSummary {
-                                            current_ctx: cur_ctx,
-                                            ..PgraphExceptionSummary::default()
-                                        };
-                                        batch.record(summary, XID_FIFO_CTXSW_TIMEOUT);
+                                        let cur_ctx = rd(&mut io, FECS_CURRENT_CTX);
+                                        if is_pri_fault_word(cur_ctx) {
+                                            // Cannot distinguish a hung channel from an idle
+                                            // context on a PRI-faulted FECS_CURRENT_CTX read;
+                                            // leave bit 8 pending for bounded retry instead of
+                                            // acknowledging without RC recovery.
+                                            ack_fifo &= !0x0000_0100;
+                                        } else {
+                                            let summary = PgraphExceptionSummary {
+                                                current_ctx: cur_ctx,
+                                                ..PgraphExceptionSummary::default()
+                                            };
+                                            batch.record(summary, XID_FIFO_CTXSW_TIMEOUT);
+                                            ctxsw_recorded_or_pending = true;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if ack_fifo != 0 {
-                            wr(&mut io, 0x2100, ack_fifo);
+                            if ack_fifo != 0 {
+                                let ack_ok = io.write32(0x2100, ack_fifo).is_ok();
+                                if (ack_fifo & 0x0000_0100) != 0 {
+                                    if ack_ok {
+                                        self.pending_ctxsw_timeout_ack
+                                            .store(false, Ordering::Release);
+                                    } else if ctxsw_recorded_or_pending {
+                                        self.pending_ctxsw_timeout_ack
+                                            .store(true, Ordering::Release);
+                                    }
+                                }
+                            }
                         }
                         if mmu_fault_stalled {
                             break;
@@ -10073,6 +10094,8 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() {
             return true;
         }
+        let _mmu_guard = self.irq_ctx().map(|ctx| ctx.lock_mmu_fault());
+        let pending_ack = self.pending_ctxsw_timeout_ack_ref();
         let Ok(fifo) = self.pci_read32_checked(0x2100) else {
             return false;
         };
@@ -10080,14 +10103,12 @@ impl LiveEngine {
             return false;
         }
         if (fifo & 0x0000_0100) == 0 {
-            self.pending_ctxsw_timeout_ack
-                .store(false, Ordering::Release);
+            pending_ack.store(false, Ordering::Release);
             return true;
         }
-        if self.pending_ctxsw_timeout_ack.load(Ordering::Acquire) {
+        if pending_ack.load(Ordering::Acquire) {
             if self.pci_write32_checked(0x2100, 0x0000_0100).is_ok() {
-                self.pending_ctxsw_timeout_ack
-                    .store(false, Ordering::Release);
+                pending_ack.store(false, Ordering::Release);
                 return true;
             }
             return false;
@@ -10118,10 +10139,10 @@ impl LiveEngine {
             XID_FIFO_CTXSW_TIMEOUT,
         );
         if self.pci_write32_checked(0x2100, 0x0000_0100).is_ok() {
+            pending_ack.store(false, Ordering::Release);
             true
         } else {
-            self.pending_ctxsw_timeout_ack
-                .store(true, Ordering::Release);
+            pending_ack.store(true, Ordering::Release);
             false
         }
     }
@@ -14317,8 +14338,17 @@ impl LiveEngine {
                 let _ = self.rd32(0x252c);
             }
             let fifo_w1c = fifo & !0x4000_0000;
-            if fifo_w1c != 0 {
-                self.wr32(0x2100, fifo_w1c);
+            let _mmu_guard = self.irq_ctx().map(|ctx| ctx.lock_mmu_fault());
+            if (fifo & 0x0000_0100) == 0 {
+                self.pending_ctxsw_timeout_ack_ref()
+                    .store(false, Ordering::Release);
+            }
+            if fifo_w1c != 0
+                && self.pci_write32_checked(0x2100, fifo_w1c).is_ok()
+                && (fifo_w1c & 0x0000_0100) != 0
+            {
+                self.pending_ctxsw_timeout_ack_ref()
+                    .store(false, Ordering::Release);
             }
         }
         self.flush_bus();
@@ -14363,6 +14393,14 @@ impl LiveEngine {
     }
 
     #[inline]
+    fn pending_ctxsw_timeout_ack_ref(&self) -> &core::sync::atomic::AtomicBool {
+        match self.irq_ctx() {
+            Some(ctx) => &ctx.pending_ctxsw_timeout_ack,
+            None => &self.pending_ctxsw_timeout_ack,
+        }
+    }
+
+    #[inline]
     fn pending_pbdma_w1c_refs(
         &self,
         idx: usize,
@@ -14385,6 +14423,8 @@ impl LiveEngine {
         }
         if let Some(ctx) = self.irq_ctx() {
             ctx.pending_mmu_fault_w1c.store(0, Ordering::Release);
+            ctx.pending_ctxsw_timeout_ack
+                .store(false, Ordering::Release);
             for p in 0..3 {
                 ctx.pending_pbdma_w1c_i0[p].store(0, Ordering::Release);
                 ctx.pending_pbdma_w1c_i1[p].store(0, Ordering::Release);
