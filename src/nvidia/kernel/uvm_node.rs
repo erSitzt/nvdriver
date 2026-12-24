@@ -4473,18 +4473,30 @@ fn map_peer_bar1(
 /// that could not be unmapped quarantines the tree ([`SysmemPageTree::clear_channel_range`]).
 #[inline(never)]
 fn map_global_ctx_buffers(tree: &mut SysmemPageTree, globals: &[(u64, u64, u64); 3]) -> bool {
+    let v1 = tree.v1;
     for (buf_idx, &(va, phys, size)) in globals.iter().enumerate() {
         if va != 0 && phys != 0 && size != 0 {
             let pages = size / PAGE_4K;
             // Only a GR engine without GSP-RM (before Turing) has these buffers, and there pitch is stock's default kind.
             if let Err(mapped) = tree.map_4k_pages_batched(va, pages, |i| {
-                mmu_v2::make_pte_4k_kind(
-                    phys + i * PAGE_4K,
-                    true,
-                    Protection::ReadWriteAtomic,
-                    true,
-                    mmu_v2::PTE_KIND_PITCH,
-                )
+                let p = phys + i * PAGE_4K;
+                if v1 {
+                    mmu_v1::make_pte_kind(
+                        mmu_v1::Aperture::Video,
+                        p,
+                        Protection::ReadWriteAtomic,
+                        true,
+                        mmu_v1::PTE_KIND_PITCH,
+                    )
+                } else {
+                    mmu_v2::make_pte_4k_kind(
+                        p,
+                        true,
+                        Protection::ReadWriteAtomic,
+                        true,
+                        mmu_v2::PTE_KIND_PITCH,
+                    )
+                }
             }) {
                 tree.clear_channel_range(va, mapped * PAGE_4K);
                 for &(prev_va, prev_phys, prev_size) in &globals[..buf_idx] {
@@ -20204,6 +20216,22 @@ mod tests {
             // Single-page unmap clears va_sked.
             tree.unmap_page_4k(va_sked);
             assert_eq!(read_pte_v1(&tree, va_sked), 0);
+
+            // Global GR context buffers must use V1 PTE encoding (PA at bit 4), not V2.
+            let g_va = 4 * pde_span + 2 * PAGE_4K;
+            let g_phys = 0x3000_0000u64;
+            let globals = [(g_va, g_phys, 2 * PAGE_4K), (0, 0, 0), (0, 0, 0)];
+            assert!(map_global_ctx_buffers(&mut tree, &globals));
+            for i in 0..2u64 {
+                let expected = mmu_v1::make_pte_kind(
+                    mmu_v1::Aperture::Video,
+                    g_phys + i * PAGE_4K,
+                    Protection::ReadWriteAtomic,
+                    true,
+                    mmu_v1::PTE_KIND_PITCH,
+                );
+                assert_eq!(read_pte_v1(&tree, g_va + i * PAGE_4K), expected);
+            }
 
             tree.destroy(&mut pools);
             assert!(!tree.v1);
