@@ -1822,6 +1822,8 @@ const TSG_PREEMPT_REG: u64 = 0x2634;
 /// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
 const PREEMPT_LIMIT_US: u32 = 100_000;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
+/// Polls of one microsecond plus one register read each.
+const MAXWELL_PREEMPT_POLLS: u32 = 3_000_000;
 const MAX_RUNLISTS: usize = 16;
 const RUNLIST_BYTES: u64 = 0x2_0000;
 /// Headroom reserved above `vram_floor` for explicit-PDB page-table allocations so they
@@ -10243,7 +10245,7 @@ impl LiveEngine {
         }
         let lost = core::cell::Cell::new(false);
         let st = preempt_wait_loop(
-            None,
+            self.arch_mode.is_maxwell().then_some(MAXWELL_PREEMPT_POLLS),
             || {
                 self.read_pri_register(TSG_PREEMPT_REG as u32)
                     .unwrap_or_else(|| {
@@ -16894,6 +16896,10 @@ impl Engine for LiveEngine {
                 };
             }
             use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+            // Maxwell stops compute at wait-for-idle only: the running grid has to end first.
+            // The caller releases the group's memory next.
+            let timeout_us = timeout_us
+                .or_else(|| self.arch_mode.is_maxwell().then_some(MAXWELL_PREEMPT_POLLS));
             let st = preempt_wait_loop(
                 timeout_us,
                 || match self.pci_read32_checked(TSG_PREEMPT_REG) {
