@@ -2018,7 +2018,7 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
 }
 
 #[inline(never)]
-fn record_legacy_pcie_gen_outcome(
+pub(crate) fn record_legacy_pcie_gen_outcome(
     pci: *mut core::ffi::c_void,
     outcome: Result<
         Option<(
@@ -2111,13 +2111,14 @@ fn run_first_open_stages(
         let req_gen = effective_force_pcie_gen(pci);
         if req_gen >= 2 {
             let mut guard = unsafe { lease.lock_register_io() }?;
-            let _ = apply_opt_in_pcie_gen_override_with_req_gen(
+            let outcome = apply_opt_in_pcie_gen_override_with_req_gen(
                 pci,
                 req_gen,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
+            record_legacy_pcie_gen_outcome(pci, outcome);
         }
     }
     // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
