@@ -34364,9 +34364,13 @@ mod tests {
     fn maxwell_uvm_late_sysmem_free_after_vas_destroy_does_not_walk_recycled_root() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_address_space_destroy, nv_rs_uvm_iface_memory_alloc_sys,
-            nv_rs_uvm_iface_memory_free,
+            nv_rs_uvm_iface_memory_free, TEST_FREED_OWNED_SYSMEM,
         };
         use nv_rs_core::uvm::interface_abi::UvmGpuAllocInfo;
+
+        unsafe extern "C" {
+            fn nv_rs_uvm_kvzalloc(bytes: usize) -> *mut c_void;
+        }
 
         const GPU_ID: u32 = UvmFfiFixture::GPU_ID;
         let mock = MockPraminGuard::install();
@@ -34387,6 +34391,8 @@ mod tests {
         let page_phys: [u64; 1] = [0x2000_0000];
         let mut gpu_va = 0u64;
         let mut info: UvmGpuAllocInfo = unsafe { core::mem::zeroed() };
+        let cpu_ptr = unsafe { nv_rs_uvm_kvzalloc(0x1000) } as usize;
+        assert_ne!(cpu_ptr, 0);
         assert_eq!(
             unsafe {
                 nv_rs_uvm_iface_memory_alloc_sys(
@@ -34396,7 +34402,7 @@ mod tests {
                     1,
                     &mut gpu_va,
                     &mut info,
-                    0,
+                    cpu_ptr,
                 )
             },
             status::OK.0
@@ -34411,8 +34417,9 @@ mod tests {
         assert!(unsafe { (*fixture.pool).engines[0].free_v1_128k.as_slice().contains(&pdb1) });
 
         // Simulate `pdb1` being recycled as another owner's page directory whose PDE points to a
-        // video-memory small page table; a late `memory_free` must NOT walk `pdb1`, touch the
-        // decoded child leaf slot, or issue a TLB flush for the recycled root.
+        // video-memory small page table; a late `memory_free` must release the owned sysmem record
+        // and backing while NOT walking `pdb1`, touching the decoded child leaf slot, or issuing a
+        // TLB flush for the recycled root.
         let walk = mmu_v1::walk_va(gpu_va, 16).unwrap();
         let sentinel_addr = pdb1 + u64::from(walk.pde_index) * 8;
         let sentinel_val = mmu_v1::encode_pde_multi(mmu_v1::PdeMultiParams {
@@ -34434,7 +34441,17 @@ mod tests {
             m.tlb_commands.len()
         });
 
+        TEST_FREED_OWNED_SYSMEM.with_borrow_mut(|v| v.clear());
         unsafe { nv_rs_uvm_iface_memory_free(vas, gpu_va) };
+        assert_eq!(
+            TEST_FREED_OWNED_SYSMEM.with_borrow(|v| v.clone()),
+            [cpu_ptr],
+            "late memory_free must retire the owned sysmem record and free its backing"
+        );
+        // A second free must be a no-op because the owned allocation slot was cleared.
+        TEST_FREED_OWNED_SYSMEM.with_borrow_mut(|v| v.clear());
+        unsafe { nv_rs_uvm_iface_memory_free(vas, gpu_va) };
+        assert!(TEST_FREED_OWNED_SYSMEM.with_borrow(|v| v.is_empty()));
         mock.with(|m| {
             assert_eq!(m.read64(sentinel_addr), sentinel_val);
             assert_eq!(m.read64(child_leaf_addr), sentinel_leaf_val);
