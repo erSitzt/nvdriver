@@ -208,8 +208,8 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
         return None;
     }
     match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
-        Ok((before, after)) => Some((before, effective, after)),
-        Err(_) => {
+        Ok((before, after)) if after >= effective => Some((before, effective, after)),
+        _ => {
             if (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32 {
                 let _ = set_upstream_tls(prev_upstream);
             }
@@ -1279,7 +1279,33 @@ mod tests {
         assert_eq!(bridge_tls, 1);
 
         // Successful retrain retains the new upstream bridge TLS.
-        let mut ok_regs = MockBifRegs {
+        struct PromotingBifRegs {
+            lcs: u32,
+            lcs2: u32,
+        }
+        impl RegisterIo for PromotingBifRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs = value & !LINK_CTRL_RETRAIN_BIT;
+                        if (value & LINK_CTRL_RETRAIN_BIT) != 0 {
+                            self.lcs = (self.lcs & !(0xf << 16)) | ((self.lcs2 & 0xf) << 16);
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut ok_regs = PromotingBifRegs {
             lcs: (16 << 20) | (1 << 16),
             lcs2: 1,
         };
@@ -1297,7 +1323,10 @@ mod tests {
             &mut ok_regs,
             |_| {},
         );
-        assert!(res.is_some());
+        assert_eq!(
+            res,
+            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+        );
         assert_eq!(ok_bridge_tls, 3);
         assert_eq!(ok_regs.lcs2 & 0xf, 3);
     }
@@ -2590,5 +2619,30 @@ mod tests {
         );
         assert!(!upstream_set_called);
         assert_eq!(override_regs.lcs2, 1);
+
+        //   (d) Retrain settling below effective target restores upstream TLS and returns `None`.
+        let mut shortfall_regs = MockBifRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+        };
+        let mut tls_history = [0u32; 4];
+        let mut tls_count = 0usize;
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                3,
+                PcieSpeed::Gen3,
+                4,
+                || 1,
+                |target| {
+                    tls_history[tls_count] = target;
+                    tls_count += 1;
+                    0
+                },
+                &mut shortfall_regs,
+                |_| {},
+            ),
+            None
+        );
+        assert_eq!(&tls_history[..tls_count], &[3, 1]);
     }
 }
