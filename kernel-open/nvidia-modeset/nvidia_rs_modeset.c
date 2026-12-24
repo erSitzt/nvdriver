@@ -11147,24 +11147,32 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 	if (!ss->is_64bit && !ss->rm_max_mem_handle)
 		ss->is_64bit = true;
 
-	if (nv_rs_modeset_acquire_rm_sysmem_pages(ss->rm_client, ss->rm_sem_mem_handle,
-						  &ss->sem_pages, &ss->sem_page_count,
-						  &ss->sem_size, &ss->sem_pin_token) != 0 ||
-	    ss->sem_page_count == 0)
-		goto fail;
-
 	{
-		u64 slots_per_page = PAGE_SIZE / KMS_SEMSURF_STRIDE;
-		u64 need_pages = DIV_ROUND_UP(ss->rm_slot_count, slots_per_page);
-		u32 sem_vmap_pages = (u32)min_t(u64, ss->sem_page_count, need_pages);
-		u64 sem_mapped_bytes = min_t(u64, ss->sem_size,
-					     (u64)sem_vmap_pages * PAGE_SIZE);
+		u32 sem_cache = 0;
 
-		ss->sem_va = vmap(ss->sem_pages, sem_vmap_pages, VM_MAP, PAGE_KERNEL);
-		if (!ss->sem_va)
+		if (nv_rs_modeset_acquire_rm_sysmem_pages_v2(ss->rm_client, ss->rm_sem_mem_handle,
+							     &ss->sem_pages, &ss->sem_page_count,
+							     &ss->sem_size, &sem_cache,
+							     &ss->sem_pin_token) != 0 ||
+		    ss->sem_page_count == 0)
 			goto fail;
-		ss->sem_size = sem_mapped_bytes;
-		mapped_slots = sem_mapped_bytes / KMS_SEMSURF_STRIDE;
+
+		{
+			u64 slots_per_page = PAGE_SIZE / KMS_SEMSURF_STRIDE;
+			u64 need_pages = DIV_ROUND_UP(ss->rm_slot_count, slots_per_page);
+			u32 sem_vmap_pages = (u32)min_t(u64, ss->sem_page_count, need_pages);
+			u64 sem_mapped_bytes = min_t(u64, ss->sem_size,
+						     (u64)sem_vmap_pages * PAGE_SIZE);
+			pgprot_t sem_prot = sem_cache == 2 ? pgprot_writecombine(PAGE_KERNEL) :
+					    sem_cache == 1 ? pgprot_noncached(PAGE_KERNEL) :
+							     PAGE_KERNEL;
+
+			ss->sem_va = vmap(ss->sem_pages, sem_vmap_pages, VM_MAP, sem_prot);
+			if (!ss->sem_va)
+				goto fail;
+			ss->sem_size = sem_mapped_bytes;
+			mapped_slots = sem_mapped_bytes / KMS_SEMSURF_STRIDE;
+		}
 	}
 	if (!ss->is_64bit) {
 		if (ss->rm_max_mem_handle == ss->rm_sem_mem_handle) {
@@ -11174,22 +11182,28 @@ static struct nv_rs_kms_semsurf *kms_semsurf_import(struct nv_rs_kms_device *dev
 		} else if (ss->rm_max_mem_handle != 0) {
 			u64 slots_per_page = PAGE_SIZE / KMS_SEMSURF_STRIDE;
 			u64 need_pages = DIV_ROUND_UP(ss->rm_slot_count, slots_per_page);
+			u32 max_cache = 0;
 			u32 vmap_pages;
 			u64 max_mapped_bytes;
+			pgprot_t max_prot;
 
-			if (nv_rs_modeset_acquire_rm_sysmem_pages(ss->rm_client,
-								  ss->rm_max_mem_handle,
-								  &ss->max_pages,
-								  &ss->max_page_count,
-								  &ss->max_size,
-								  &ss->max_pin_token) != 0 ||
+			if (nv_rs_modeset_acquire_rm_sysmem_pages_v2(ss->rm_client,
+								     ss->rm_max_mem_handle,
+								     &ss->max_pages,
+								     &ss->max_page_count,
+								     &ss->max_size,
+								     &max_cache,
+								     &ss->max_pin_token) != 0 ||
 			    ss->max_page_count == 0)
 				goto fail;
 			vmap_pages = (u32)min_t(u64, ss->max_page_count, need_pages);
 			max_mapped_bytes = min_t(u64, ss->max_size,
 						 (u64)vmap_pages * PAGE_SIZE);
+			max_prot = max_cache == 2 ? pgprot_writecombine(PAGE_KERNEL) :
+				   max_cache == 1 ? pgprot_noncached(PAGE_KERNEL) :
+						    PAGE_KERNEL;
 			ss->max_va = vmap(ss->max_pages, vmap_pages,
-					  VM_MAP, PAGE_KERNEL);
+					  VM_MAP, max_prot);
 			if (!ss->max_va)
 				goto fail;
 			ss->max_size = max_mapped_bytes;
