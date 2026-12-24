@@ -226,18 +226,29 @@ pub mod chip {
         }
 
         /// REA-verified 580.178.04 `(acr_hs_bundle, acr_sig_bundle)` pair for Maxwell/Pascal
-        /// (`_nv016827rm`/`_nv016823rm` GM20x, `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
+        /// (`_nv016827rm`/`_nv016824rm` GM200/GM204, `_nv016827rm`/`_nv016823rm` GM206,
+        /// `_nv016828rm`/`_nv016825rm` GP100, `_nv016888rm` GP10x),
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
         pub const fn acr_firmware_bundles(self) -> Option<(u32, u32)> {
             match self {
                 // Kepler GK10x: ACR/SEC2 absent on GK107 (470 REA B3); no 580 pack.
                 Self::Gk104 | Self::Gk106 | Self::Gk107 => None,
                 Self::Gm107 | Self::Gm108 => None,
-                Self::Gm200 | Self::Gm204 | Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
+                Self::Gm200 | Self::Gm204 => Some((0x0114_32b8, 0x0114_3248)),
+                Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
                 Self::Gp100 => Some((0x0114_3290, 0x0114_31b8)),
                 Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108 => {
                     Some((0x0114_3150, 0x0114_3150))
                 }
+            }
+        }
+
+        /// REA-verified 580.178.04 `(acr_unload_bundle, acr_unload_sig_bundle)` pair
+        /// (`_nv016814rm`/`_nv016811rm` for GM200/GM204).
+        pub const fn acr_unload_bundles(self) -> Option<(u32, u32)> {
+            match self {
+                Self::Gm200 | Self::Gm204 => Some((0x0114_0bb8, 0x0114_0b70)),
+                _ => None,
             }
         }
 
@@ -1790,6 +1801,65 @@ pub mod pre_gsp_boot {
         ]
     }
 
+    /// Typed FECS context-buffer size queries (excludes `FECS_METHOD_HALT_PIPELINE` `0x04`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FecsCtxSizeQuery {
+        Main,
+        Zcull,
+        Pm,
+        Preempt,
+    }
+
+    /// FECS CTXSW mailbox 0 (`NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX(0)`), distinct from the
+    /// Falcon mailbox 0 register (`NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0` = `0x0040_9040`).
+    pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_REG_0: u32 = 0x0040_9800;
+
+    /// Returns the MMIO write sequence to configure the FECS watchdog timeout (`method 0x21`).
+    pub fn fecs_set_watchdog_timeout_mmio(timeout: u32) -> [MmioOp; 3] {
+        [
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_REG_0,
+                val: 0,
+            },
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_METHOD_DATA,
+                val: timeout,
+            },
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_METHOD_PUSH,
+                val: 0x21,
+            },
+        ]
+    }
+
+    /// Returns the MMIO write sequence to issue a typed FECS context-buffer size query.
+    pub fn fecs_query_ctx_size_mmio(query: FecsCtxSizeQuery) -> [MmioOp; 4] {
+        let method = match query {
+            FecsCtxSizeQuery::Main => FECS_METHOD_DISCOVER_IMAGE_SIZE,
+            FecsCtxSizeQuery::Zcull => 0x16,
+            FecsCtxSizeQuery::Pm => 0x25,
+            FecsCtxSizeQuery::Preempt => 0x1a,
+        };
+        [
+            MmioOp::Write32 {
+                reg: 0x40_9840,
+                val: u32::MAX,
+            },
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_REG_0,
+                val: 0,
+            },
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_METHOD_DATA,
+                val: 0,
+            },
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_METHOD_PUSH,
+                val: method,
+            },
+        ]
+    }
+
     /// FECS golden context size discovery for Maxwell/Pascal pre-GSP bring-up. Pushes
     /// `FECS_METHOD_DISCOVER_IMAGE_SIZE` through `exec` (which returns the last read) and no
     /// other method: stock 580.178.04 does not follow it with `FECS_METHOD_HALT_PIPELINE`
@@ -2597,7 +2667,7 @@ pub mod fifo {
     pub const NV_PCCSR_CHANNEL_BASE: u32 = 0x0080_0004;
     pub const NV_PCCSR_CHANNEL_STRIDE: u32 = 8;
     pub const NV_PCCSR_CHANNEL_INST_BIND: u32 = 0x8000_0000;
-    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0100;
+    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0400;
     pub const NV_PCCSR_CHANNEL_ENABLE_CLR: u32 = 0x0000_0800;
 
     pub const NV_PPBDMA_BASE: u32 = 0x0004_0000;
@@ -2619,7 +2689,7 @@ pub mod fifo {
     pub const fn copy_runlists_from_ptop(chip: ChipId) -> bool {
         matches!(
             chip,
-            ChipId::Gm107 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
+            ChipId::Gm107 | ChipId::Gm200 | ChipId::Gp100 | ChipId::Gp102 | ChipId::Gp104
         )
     }
 
@@ -2699,22 +2769,22 @@ pub mod fifo {
         [chid & 0x0fff, 0]
     }
 
-    /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG).
-    /// - word0: bit 0 = 1 (`TYPE_TSG`), bits `15:8` = timeslice (`scale << 4 | timeout`),
-    ///   bits `23:16` = `tsg_length`
-    /// - word1: bits `11:0` = `tsg_id`
+    /// Encode an 8-byte Maxwell TSG header runlist entry (`_nv055353rm`, `NV_RAMRL_ENTRY` type=TSG).
+    /// - word0: bits `11:0` = `tsg_id`, bit `13` = 1 (`TYPE_TSG`), bits `17:14` = `timeslice_scale`,
+    ///   bits `25:18` = `timeslice_timeout`, bits `31:26` = `tsg_length`
+    /// - word1: `0`
     pub const fn encode_runlist_tsg_v1(
         tsg_id: u32,
         tsg_length: u8,
         timeslice_scale: u8,
         timeslice_timeout: u8,
     ) -> [u32; 2] {
-        let w0 = 1u32
-            | (((timeslice_timeout as u32) & 0xf) << 8)
-            | (((timeslice_scale as u32) & 0xf) << 12)
-            | ((tsg_length as u32) << 16);
-        let w1 = tsg_id & 0x0fff;
-        [w0, w1]
+        let w0 = (tsg_id & 0x0fff)
+            | (1u32 << 13)
+            | (((timeslice_scale as u32) & 0xf) << 14)
+            | (((timeslice_timeout as u32) & 0xff) << 18)
+            | (((tsg_length as u32) & 0x3f) << 26);
+        [w0, 0]
     }
 
     /// Pascal TSG identifier, timeslice and member count share word zero.
@@ -2801,7 +2871,7 @@ pub mod fifo {
         }
     }
 
-    /// Exact `_nv027818rm`: enable channel via `0x800004 + chid * 8 |= 0x100`.
+    /// Exact `_nv040207rm`: enable channel via `0x800004 + chid * 8 |= 0x400`.
     pub const fn ccsr_enable_mmio(chid: u32, cur_status: u32) -> MmioOp {
         MmioOp::Write32 {
             reg: NV_PCCSR_CHANNEL_BASE + chid * NV_PCCSR_CHANNEL_STRIDE,
@@ -2927,6 +2997,7 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(malformed_mask, 0);
         assert!(fifo::skips_tsg_preempt(true, true, 4, malformed_mask));
+        assert!(fifo::copy_runlists_from_ptop(chip::ChipId::Gm200));
         assert!(!fifo::copy_runlists_from_ptop(chip::ChipId::Gm204));
         assert!(!fifo::skips_tsg_preempt(true, true, 0, 0));
         assert!(!fifo::skips_tsg_preempt(true, true, 6, 0));
@@ -3542,7 +3613,7 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x1020_e007, 0]);
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])
@@ -3579,7 +3650,7 @@ mod tests {
             fifo::ccsr_enable_mmio(5, 0),
             MmioOp::Write32 {
                 reg: 0x80002c,
-                val: 0x100
+                val: 0x400
             }
         );
         assert_eq!(
@@ -4804,6 +4875,45 @@ mod tests {
     }
 
     #[test]
+    fn gm200_mmu_v1_tlb_invalidate_targets_pdb_without_pascal_ack_bits() {
+        let pdb_phys = 0x1_7b6f_b000u64;
+        let ops = mmu_v1::encode_tlb_invalidate_mmio(mmu_v1::TlbInvalidateParams {
+            pdb_phys,
+            pdb_is_sysmem: false,
+            all_va: true,
+            all_pdb: false,
+            hubtlb_only: false,
+            sys_membar: false,
+            ack_type: 0,
+        });
+        // Exact `_nv040940rm` + `_nv040843rm` + `_nv040944rm` sequence on GM200:
+        // PDB register holds `(pdb_phys >> 12) << 4` with VIDMEM aperture (bit 1 = 0),
+        // and INVALIDATE holds `0x8000_0001` (`TRIGGER | ALL_VA`, no Pascal `0x40`/`0x80`).
+        assert_eq!(
+            ops[0],
+            MmioOp::Write32 {
+                reg: mmu_v1::NV_PFB_PRI_MMU_INVALIDATE_PDB,
+                val: 0x017b_6fb0,
+            }
+        );
+        assert_eq!(
+            ops[1],
+            MmioOp::Write32 {
+                reg: mmu_v1::NV_PFB_PRI_MMU_INVALIDATE,
+                val: 0x8000_0001,
+            }
+        );
+        assert_eq!(
+            ops[2],
+            MmioOp::Poll32 {
+                reg: mmu_v1::NV_PFB_PRI_MMU_CTRL,
+                mask: mmu_v1::MMU_CTRL_PRI_FIFO_EMPTY,
+                expect: mmu_v1::MMU_CTRL_PRI_FIFO_EMPTY,
+            }
+        );
+    }
+
+    #[test]
     fn gm107_fecs_boot_rejects_non_gm107_without_mmio() {
         let imgs = pre_gsp_boot::Gm107FecsImages {
             fecs_dmem: &[1, 2, 3, 4],
@@ -5832,6 +5942,50 @@ mod tests {
         assert!(
             extractor.contains("0x1147e08"),
             "extract_gv100_firmware.py must include GM107 GR netlist descriptor 0x1147e08 in gm20x.fw"
+        );
+    }
+
+    #[test]
+    fn fecs_watchdog_and_ctx_size_queries_clear_ctxsw_mailbox_0x409800() {
+        let wd = pre_gsp_boot::fecs_set_watchdog_timeout_mmio(0x3fff_ffff);
+        assert_eq!(
+            wd,
+            [
+                MmioOp::Write32 {
+                    reg: 0x0040_9800,
+                    val: 0,
+                },
+                MmioOp::Write32 {
+                    reg: pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_DATA,
+                    val: 0x3fff_ffff,
+                },
+                MmioOp::Write32 {
+                    reg: pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_PUSH,
+                    val: 0x21,
+                },
+            ]
+        );
+        let q = pre_gsp_boot::fecs_query_ctx_size_mmio(pre_gsp_boot::FecsCtxSizeQuery::Main);
+        assert_eq!(
+            q,
+            [
+                MmioOp::Write32 {
+                    reg: 0x0040_9840,
+                    val: u32::MAX,
+                },
+                MmioOp::Write32 {
+                    reg: 0x0040_9800,
+                    val: 0,
+                },
+                MmioOp::Write32 {
+                    reg: pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_DATA,
+                    val: 0,
+                },
+                MmioOp::Write32 {
+                    reg: pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_PUSH,
+                    val: pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
+                },
+            ]
         );
     }
 }

@@ -864,6 +864,8 @@ struct nv_rs_rmapi_gpu_node {
     bool gsp_rm_gpu;
     bool wb_ho_tracked;
     bool pascal_userd_gpu;
+    bool maxwell_userd_gpu;
+    u64 userd_va_base;
     bool userd_runtime_live;
     bool userd_pm_lost;
     bool dyn_bar1_runtime_live;
@@ -3863,6 +3865,13 @@ void *nv_rs_rmapi_os_kernel_address(u64 token);
 u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *bytes, size_t length);
 void nv_rs_rmapi_os_sleep_us(u32 us);
 u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, size_t length);
+u32 nv_rs_rmapi_os_semsurf_write_32(u32 sem_gpu, u64 sem_token, u64 sem_off,
+                                    u32 max_gpu, u64 max_token, u64 max_off, u64 val);
+u32 nv_rs_rmapi_os_semsurf_read_32(u32 sem_gpu, u64 sem_token, u64 sem_off,
+                                   u32 max_gpu, u64 max_token, u64 max_off, u64 *val_out);
+u32 nv_rs_rmapi_os_semsurf_raise_32(u32 sem_gpu, u64 sem_token, u64 sem_off,
+                                    u32 max_gpu, u64 max_token, u64 max_off, u64 target,
+                                    bool *out_raised, bool *out_max_bumped);
 u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
                                       u64 expected, u64 desired, u64 *prev_out);
 u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
@@ -7045,6 +7054,231 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
     return rc;
 }
 
+/* Shared leaf spinlock serializing 32-bit RM and KMS semaphore-surface `(sem32, maxSubmitted)`
+ * transactions so concurrent KMS reads/signals/auto-updates never interleave between RM's
+ * payload and epoch updates.
+ * Lock order:
+ *   KMS: `ss->lock` -> `nv_rs_semsurf_io_lock`
+ *   RM:  `[nv_rs_rmapi_lock ->] nv_rs_rmapi_alloc_lock` -> `nv_rs_semsurf_io_lock`
+ * Never sleeps and never acquires another lock while held. */
+static DEFINE_SPINLOCK(nv_rs_semsurf_io_lock);
+
+unsigned long nv_rs_modeset_semsurf_io_lock(void);
+unsigned long nv_rs_modeset_semsurf_io_lock(void)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_semsurf_io_lock, flags);
+    return flags;
+}
+EXPORT_SYMBOL(nv_rs_modeset_semsurf_io_lock);
+
+void nv_rs_modeset_semsurf_io_unlock(unsigned long flags);
+void nv_rs_modeset_semsurf_io_unlock(unsigned long flags)
+{
+    spin_unlock_irqrestore(&nv_rs_semsurf_io_lock, flags);
+}
+EXPORT_SYMBOL(nv_rs_modeset_semsurf_io_unlock);
+
+static bool nv_rs_semsurf_atomic_raise_u64(u64 *ptr, u64 target)
+{
+    u64 cur = READ_ONCE(*ptr);
+
+    while (cur < target) {
+        u64 prev = cmpxchg64(ptr, cur, target);
+
+        if (prev == cur)
+            return true;
+        cur = prev;
+    }
+    return false;
+}
+
+/* Atomically updates a 32-bit semaphore-surface `(sem32, maxSubmitted)` pair under a single
+ * `nv_rs_rmapi_alloc_lock` + `nv_rs_semsurf_io_lock` transaction. Both backing ranges are
+ * validated (including `!alloc->writable` and pending DMA unmap checks) before either word
+ * is modified, so `BUSY_RETRY` never leaves a half-updated pair. */
+u32 nv_rs_rmapi_os_semsurf_write_32(u32 sem_gpu, u64 sem_token, u64 sem_off,
+                                    u32 max_gpu, u64 max_token, u64 max_off, u64 val)
+{
+    struct nv_rs_rmapi_alloc *sem_alloc, *max_alloc;
+    u64 sem_total, max_total;
+    u32 rc = 0;
+
+    if ((sem_off & 3) != 0 || (max_off & 7) != 0)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    sem_alloc = nv_rs_rmapi_alloc_find(sem_token);
+    max_alloc = (max_token == sem_token) ? sem_alloc : nv_rs_rmapi_alloc_find(max_token);
+    if (!sem_alloc || sem_alloc->external_dma || !sem_alloc->writable ||
+        !max_alloc || max_alloc->external_dma || !max_alloc->writable) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        sem_total = sem_alloc->count << PAGE_SHIFT;
+        max_total = max_alloc->count << PAGE_SHIFT;
+        if (sem_off > sem_total || 4 > sem_total - sem_off ||
+            max_off > max_total || 8 > max_total - max_off) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            rc = nv_rs_rmapi_kernel_range_locked(sem_alloc, sem_off, 4);
+            if (!rc)
+                rc = nv_rs_rmapi_kernel_range_locked(max_alloc, max_off, 8);
+            if (!rc) {
+                struct nv_rs_dma_sync_ctx sem_sync = {
+                    .offset = sem_off,
+                    .length = 4,
+                    .gpu_id = sem_gpu,
+                    .filter_gpu = true,
+                    .dir = DMA_BIDIRECTIONAL,
+                };
+                struct nv_rs_dma_sync_ctx max_sync = {
+                    .offset = max_off,
+                    .length = 8,
+                    .gpu_id = max_gpu,
+                    .filter_gpu = true,
+                    .dir = DMA_BIDIRECTIONAL,
+                };
+                unsigned long flags;
+                u32 *sem_ptr = (u32 *)((u8 *)sem_alloc->kernel + sem_off);
+                u64 *max_ptr = (u64 *)((u8 *)max_alloc->kernel + max_off);
+                u64 max_sub;
+                bool updated_max;
+                bool multi_epoch_jump;
+
+                nv_rs_dma_reg_for_each_alloc(max_alloc, nv_rs_dma_sync_range_cpu, &max_sync);
+                nv_rs_rmapi_sync_bounced_range_locked(max_alloc, &max_sync, false);
+                nv_rs_dma_reg_for_each_alloc(sem_alloc, nv_rs_dma_sync_range_cpu, &sem_sync);
+                nv_rs_rmapi_sync_bounced_range_locked(sem_alloc, &sem_sync, false);
+
+                spin_lock_irqsave(&nv_rs_semsurf_io_lock, flags);
+                max_sub = READ_ONCE(*max_ptr);
+                if (val < max_sub && (max_sub - val) >= (1ULL << 32)) {
+                    spin_unlock_irqrestore(&nv_rs_semsurf_io_lock, flags);
+                    rc = NV_RS_STATUS_INVALID_ARGUMENT;
+                } else {
+                    updated_max = val > max_sub;
+                    multi_epoch_jump = updated_max && (val - max_sub) >= (1ULL << 32);
+                    if (multi_epoch_jump) {
+                        WRITE_ONCE(*sem_ptr, (u32)val);
+                        wmb();
+                        nv_rs_semsurf_atomic_raise_u64(max_ptr, val);
+                    } else {
+                        if (updated_max) {
+                            nv_rs_semsurf_atomic_raise_u64(max_ptr, val);
+                            wmb();
+                        }
+                        WRITE_ONCE(*sem_ptr, (u32)val);
+                    }
+                    wmb();
+                    spin_unlock_irqrestore(&nv_rs_semsurf_io_lock, flags);
+
+                    if (multi_epoch_jump) {
+                        /* Match CPU payload-before-epoch store ordering on bounced mappings. */
+                        nv_rs_dma_reg_for_each_alloc(sem_alloc, nv_rs_dma_sync_range_dev, &sem_sync);
+                        nv_rs_rmapi_sync_bounced_range_locked(sem_alloc, &sem_sync, true);
+                        nv_rs_dma_reg_for_each_alloc(max_alloc, nv_rs_dma_sync_range_dev, &max_sync);
+                        nv_rs_rmapi_sync_bounced_range_locked(max_alloc, &max_sync, true);
+                    } else {
+                        if (updated_max) {
+                            nv_rs_dma_reg_for_each_alloc(max_alloc, nv_rs_dma_sync_range_dev, &max_sync);
+                            nv_rs_rmapi_sync_bounced_range_locked(max_alloc, &max_sync, true);
+                        }
+                        nv_rs_dma_reg_for_each_alloc(sem_alloc, nv_rs_dma_sync_range_dev, &sem_sync);
+                        nv_rs_rmapi_sync_bounced_range_locked(sem_alloc, &sem_sync, true);
+                    }
+                }
+            }
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
+/* Stabilized 32-bit `(sem32, maxSubmitted)` read serialized with RM and KMS writers via
+ * `nv_rs_semsurf_io_lock` while still guarding against concurrent GPU writes via the
+ * `maxSubmitted -> sem32 -> maxSubmitted` stability loop. */
+u32 nv_rs_rmapi_os_semsurf_read_32(u32 sem_gpu, u64 sem_token, u64 sem_off,
+                                   u32 max_gpu, u64 max_token, u64 max_off, u64 *val_out)
+{
+    struct nv_rs_rmapi_alloc *sem_alloc, *max_alloc;
+    u64 sem_total, max_total;
+    u32 rc = 0;
+
+    if (!val_out || (sem_off & 3) != 0 || (max_off & 7) != 0)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    sem_alloc = nv_rs_rmapi_alloc_find(sem_token);
+    max_alloc = (max_token == sem_token) ? sem_alloc : nv_rs_rmapi_alloc_find(max_token);
+    if (!sem_alloc || sem_alloc->external_dma || !max_alloc || max_alloc->external_dma) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        sem_total = sem_alloc->count << PAGE_SHIFT;
+        max_total = max_alloc->count << PAGE_SHIFT;
+        if (sem_off > sem_total || 4 > sem_total - sem_off ||
+            max_off > max_total || 8 > max_total - max_off) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            rc = nv_rs_rmapi_kernel_range_locked(sem_alloc, sem_off, 4);
+            if (!rc)
+                rc = nv_rs_rmapi_kernel_range_locked(max_alloc, max_off, 8);
+            if (!rc) {
+                struct nv_rs_dma_sync_ctx sem_sync = {
+                    .offset = sem_off,
+                    .length = 4,
+                    .gpu_id = sem_gpu,
+                    .filter_gpu = true,
+                    .dir = DMA_BIDIRECTIONAL,
+                };
+                struct nv_rs_dma_sync_ctx max_sync = {
+                    .offset = max_off,
+                    .length = 8,
+                    .gpu_id = max_gpu,
+                    .filter_gpu = true,
+                    .dir = DMA_BIDIRECTIONAL,
+                };
+                unsigned long flags;
+                const u32 *sem_ptr = (const u32 *)((const u8 *)sem_alloc->kernel + sem_off);
+                const u64 *max_ptr = (const u64 *)((const u8 *)max_alloc->kernel + max_off);
+                u64 sem32 = 0, max_sub = 0;
+                bool stable = false;
+                int iter;
+
+                nv_rs_dma_reg_for_each_alloc(max_alloc, nv_rs_dma_sync_range_cpu, &max_sync);
+                nv_rs_rmapi_sync_bounced_range_locked(max_alloc, &max_sync, false);
+                nv_rs_dma_reg_for_each_alloc(sem_alloc, nv_rs_dma_sync_range_cpu, &sem_sync);
+                nv_rs_rmapi_sync_bounced_range_locked(sem_alloc, &sem_sync, false);
+
+                spin_lock_irqsave(&nv_rs_semsurf_io_lock, flags);
+                for (iter = 0; iter < 16; iter++) {
+                    u64 m1 = READ_ONCE(*max_ptr);
+                    u64 m2;
+
+                    rmb();
+                    sem32 = (u64)READ_ONCE(*sem_ptr);
+                    rmb();
+                    m2 = READ_ONCE(*max_ptr);
+                    max_sub = m2;
+                    if (m1 == m2) {
+                        stable = true;
+                        break;
+                    }
+                }
+                spin_unlock_irqrestore(&nv_rs_semsurf_io_lock, flags);
+
+                if (!stable) {
+                    rc = NV_RS_STATUS_BUSY_RETRY;
+                } else {
+                    if ((max_sub & 0xffffffffULL) < sem32 && max_sub >= 0x100000000ULL)
+                        max_sub -= 0x100000000ULL;
+                    *val_out = (max_sub & 0xffffffff00000000ULL) | sem32;
+                }
+            }
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
 struct nv_rs_dma_check_ctx {
     const struct nv_rs_rmapi_alloc *alloc;
     u64 offset;
@@ -9163,8 +9397,13 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
                             if (!alloc->kernel)
                                 rc = NV_RS_STATUS_NO_MEMORY;
                         }
-                        if (!rc)
+                        if (!rc) {
+                            unsigned long io_flags;
+
+                            spin_lock_irqsave(&nv_rs_semsurf_io_lock, io_flags);
                             *prev_out = cmpxchg64((u64 *)((u8 *)alloc->kernel + offset), expected, desired);
+                            spin_unlock_irqrestore(&nv_rs_semsurf_io_lock, io_flags);
+                        }
                     }
                 }
             }
@@ -9229,8 +9468,152 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
                             if (!alloc->kernel)
                                 rc = NV_RS_STATUS_NO_MEMORY;
                         }
-                        if (!rc)
+                        if (!rc) {
+                            unsigned long io_flags;
+
+                            spin_lock_irqsave(&nv_rs_semsurf_io_lock, io_flags);
                             *prev_out = cmpxchg((u32 *)((u8 *)alloc->kernel + offset), expected, desired);
+                            spin_unlock_irqrestore(&nv_rs_semsurf_io_lock, io_flags);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
+/* Atomically raises a 32-bit semaphore-surface `(sem32, maxSubmitted)` pair to `target` iff
+ * its current stabilized value is `< target`, serialized with KMS under `nv_rs_semsurf_io_lock`
+ * (`nv_rs_rmapi_alloc_lock -> nv_rs_semsurf_io_lock`). Refuses bounced/non-coherent DMA ranges. */
+u32 nv_rs_rmapi_os_semsurf_raise_32(u32 sem_gpu, u64 sem_token, u64 sem_off,
+                                    u32 max_gpu, u64 max_token, u64 max_off, u64 target,
+                                    bool *out_raised, bool *out_max_bumped)
+{
+    struct nv_rs_rmapi_alloc *sem_alloc, *max_alloc;
+    u64 sem_total, max_total;
+    u32 rc = 0;
+
+    (void)sem_gpu;
+    (void)max_gpu;
+    if (!out_raised || !out_max_bumped || (sem_off & 3) != 0 || (max_off & 7) != 0)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    *out_raised = false;
+    *out_max_bumped = false;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    sem_alloc = nv_rs_rmapi_alloc_find(sem_token);
+    max_alloc = (max_token == sem_token) ? sem_alloc : nv_rs_rmapi_alloc_find(max_token);
+    if (!sem_alloc || sem_alloc->external_dma || !sem_alloc->writable ||
+        !max_alloc || max_alloc->external_dma || !max_alloc->writable) {
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        sem_total = sem_alloc->count << PAGE_SHIFT;
+        max_total = max_alloc->count << PAGE_SHIFT;
+        if (sem_off > sem_total || 4 > sem_total - sem_off ||
+            max_off > max_total || 8 > max_total - max_off) {
+            rc = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else {
+            int p1 = nv_rs_rmapi_has_pending_dma_unmap_locked(sem_alloc, sem_off >> PAGE_SHIFT, 1);
+            int p2 = (p1 == 0)
+                ? nv_rs_rmapi_has_pending_dma_unmap_locked(max_alloc, max_off >> PAGE_SHIFT, 1)
+                : 0;
+
+            if (p1 < 0 || p2 < 0) {
+                rc = NV_RS_STATUS_NO_MEMORY;
+            } else if (p1 > 0 || p2 > 0) {
+                rc = NV_RS_STATUS_BUSY_RETRY;
+            } else {
+                struct nv_rs_dma_check_ctx sem_chk = {
+                    .alloc = sem_alloc, .offset = sem_off, .length = 4, .needs_sync = false,
+                };
+                struct nv_rs_dma_check_ctx max_chk = {
+                    .alloc = max_alloc, .offset = max_off, .length = 8, .needs_sync = false,
+                };
+
+                nv_rs_dma_reg_for_each_alloc(sem_alloc, nv_rs_dma_check_needs_sync, &sem_chk);
+                if (!sem_chk.needs_sync) {
+                    int a = nv_rs_rmapi_has_bounced_alias_locked(sem_alloc, sem_off, 4);
+                    if (a < 0)
+                        rc = NV_RS_STATUS_NO_MEMORY;
+                    else if (a > 0)
+                        sem_chk.needs_sync = true;
+                }
+                if (!rc) {
+                    nv_rs_dma_reg_for_each_alloc(max_alloc, nv_rs_dma_check_needs_sync, &max_chk);
+                    if (!max_chk.needs_sync) {
+                        int a = nv_rs_rmapi_has_bounced_alias_locked(max_alloc, max_off, 8);
+                        if (a < 0)
+                            rc = NV_RS_STATUS_NO_MEMORY;
+                        else if (a > 0)
+                            max_chk.needs_sync = true;
+                    }
+                }
+                if (!rc && (sem_chk.needs_sync || max_chk.needs_sync))
+                    rc = NV_RS_STATUS_NOT_SUPPORTED;
+                if (!rc) {
+                    if (!sem_alloc->kernel) {
+                        sem_alloc->kernel = nv_rs_rmapi_kernel_map_pages(sem_alloc);
+                        if (!sem_alloc->kernel)
+                            rc = NV_RS_STATUS_NO_MEMORY;
+                    }
+                    if (!rc && !max_alloc->kernel) {
+                        max_alloc->kernel = nv_rs_rmapi_kernel_map_pages(max_alloc);
+                        if (!max_alloc->kernel)
+                            rc = NV_RS_STATUS_NO_MEMORY;
+                    }
+                }
+                if (!rc) {
+                    u32 *sem_ptr = (u32 *)((u8 *)sem_alloc->kernel + sem_off);
+                    u64 *max_ptr = (u64 *)((u8 *)max_alloc->kernel + max_off);
+                    unsigned long io_flags;
+                    bool done = false;
+                    bool max_bumped = false;
+                    int iter;
+
+                    spin_lock_irqsave(&nv_rs_semsurf_io_lock, io_flags);
+                    for (iter = 0; iter < 16; iter++) {
+                        u64 m1 = READ_ONCE(*max_ptr);
+                        u64 sem32, m2, eff_max, cur;
+
+                        rmb();
+                        sem32 = (u64)READ_ONCE(*sem_ptr);
+                        rmb();
+                        m2 = READ_ONCE(*max_ptr);
+                        if (m1 != m2)
+                            continue;
+                        eff_max = m1;
+                        if ((eff_max & 0xffffffffULL) < sem32 && eff_max >= 0x100000000ULL)
+                            eff_max -= 0x100000000ULL;
+                        cur = (eff_max & 0xffffffff00000000ULL) | sem32;
+                        if (cur >= target) {
+                            *out_raised = max_bumped;
+                            done = true;
+                            break;
+                        }
+                        if ((target - cur) < 0x100000000ULL) {
+                            if (nv_rs_semsurf_atomic_raise_u64(max_ptr, target))
+                                max_bumped = true;
+                            wmb();
+                            if (cmpxchg(sem_ptr, (u32)sem32, (u32)target) == (u32)sem32) {
+                                wmb();
+                                *out_raised = true;
+                                done = true;
+                                break;
+                            }
+                        } else if (cmpxchg(sem_ptr, (u32)sem32, (u32)target) == (u32)sem32) {
+                            wmb();
+                            (void)nv_rs_semsurf_atomic_raise_u64(max_ptr, target);
+                            wmb();
+                            *out_raised = true;
+                            done = true;
+                            break;
+                        }
+                    }
+                    spin_unlock_irqrestore(&nv_rs_semsurf_io_lock, io_flags);
+                    if (!done) {
+                        *out_max_bumped = max_bumped;
+                        rc = NV_RS_STATUS_BUSY_RETRY;
                     }
                 }
             }
@@ -10594,18 +10977,39 @@ static bool nv_rs_rmapi_userd_admitted_locked(struct nv_rs_rmapi_file *context, 
     return live;
 }
 
+static bool nv_rs_rmapi_userd_expected_base(struct nv_rs_rmapi_file *context, u32 gpu_id,
+                                            u64 *base_out)
+{
+    struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[context->gpu];
+    unsigned long flags;
+    u64 base = 0;
+    bool ok;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    ok = node->live && node->generation == context->generation &&
+        node->gpu_id == gpu_id &&
+        (node->pascal_userd_gpu || node->maxwell_userd_gpu) &&
+        node->userd_va_base != 0 && IS_ALIGNED(node->userd_va_base, PAGE_SIZE);
+    if (ok)
+        base = node->userd_va_base;
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (ok)
+        *base_out = base;
+    return ok;
+}
+
 u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                                    u64 owner, u32 block, u64 *address, u64 *cookie)
 {
     struct nv_rs_rmapi_file *source = (struct nv_rs_rmapi_file *)(unsigned long)owner;
     struct nv_rs_rmapi_file *context;
     struct file *target;
+    u64 expected_base = 0;
     u64 io_phys, user_addr;
     u32 status = NV_RS_STATUS_INVALID_ARGUMENT;
 
     if (!source || source->gpu != -1 || PAGE_SIZE != 4096 || !address || !cookie ||
-        !length || length > 0x200 - (offset & 0x1ff) ||
-        (offset & PAGE_MASK) != 0x200000ULL + (u64)block * PAGE_SIZE)
+        !length || length > 0x200 - (offset & 0x1ff))
         return status;
     target = fget(descriptor);
     if (!target)
@@ -10618,6 +11022,9 @@ u32 nv_rs_rmapi_os_map_pascal_userd(u32 gpu_id, u64 offset, u64 length, s32 desc
     if (!context || (context->control && context->control != source->file) ||
         nv_rs_dyn_bar1_file_busy(context) ||
         !nv_rs_rmapi_context_on_gpu(context, gpu_id) ||
+        !nv_rs_rmapi_userd_expected_base(context, gpu_id, &expected_base) ||
+        (u64)block > (U64_MAX - expected_base) / PAGE_SIZE ||
+        (offset & PAGE_MASK) != expected_base + (u64)block * PAGE_SIZE ||
         !nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
                                      offset & PAGE_MASK, PAGE_SIZE, offset,
                                      &io_phys, &user_addr) ||
@@ -11137,6 +11544,8 @@ void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
         if (node->live && node->gpu_id == gpu_id) {
             node->userd_runtime_live = false;
             node->userd_pm_lost |= pm_lost;
+            if (!node->pascal_userd_gpu)
+                node->userd_va_base = 0;
         }
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
@@ -11147,6 +11556,28 @@ void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
     nv_rs_rmapi_revoke_dyn_bar1_runtime(gpu_id, pm_lost);
+}
+
+void nv_rs_rmapi_runtime_userd_set_base(u32 gpu_id, u64 va_base)
+{
+    unsigned long flags;
+    int i;
+
+    mutex_lock(&nv_rs_rmapi_userd_revoke_lock);
+    mutex_lock(&nv_rs_rmapi_userd_lock);
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[i];
+
+        if (!node->live || node->gpu_id != gpu_id)
+            continue;
+        if (!node->pascal_userd_gpu && !node->maxwell_userd_gpu)
+            continue;
+        node->userd_va_base = IS_ALIGNED(va_base, PAGE_SIZE) ? va_base : 0;
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    mutex_unlock(&nv_rs_rmapi_userd_lock);
+    mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
 }
 
 /* Only a successful runtime activation opens admission. PM resume clears the
@@ -11166,7 +11597,7 @@ void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume)
             continue;
         if (verified_pm_resume)
             node->dyn_bar1_pm_lost = false;
-        if (!node->pascal_userd_gpu)
+        if (!node->pascal_userd_gpu && !node->maxwell_userd_gpu)
             continue;
         if (verified_pm_resume)
             node->userd_pm_lost = false;
@@ -14343,6 +14774,10 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->pascal_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x130 ||
                                 (desc->boot0 >> 20 & 0x1ff) == 0x134;
         added_gsp_gpu = nv_rs_wb_ho_track_gpu_node_locked(node, desc->boot0);
+        /* GM200 maps BAR1 USERD in the top 16 MiB slot of evo_display's BAR1 page tables
+         * without taking over the identity window (actual va_base published on activation). */
+        node->maxwell_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x120;
+        node->userd_va_base = node->pascal_userd_gpu ? 0x200000ULL : 0ULL;
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;
         node->dyn_bar1_runtime_live = false;
@@ -14369,6 +14804,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->live = false;
         dropped_wb_ho = nv_rs_wb_ho_take_gpu_node_locked(node, &dropped_gsp_gpu);
         node->userd_runtime_live = false;
+        node->userd_va_base = 0;
         node->dyn_bar1_runtime_live = false;
         node->dyn_bar1_pm_lost = false;
         node->dyn_bar1_configured = false;

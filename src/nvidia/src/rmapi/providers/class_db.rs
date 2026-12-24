@@ -154,22 +154,19 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         {
             None
         }
+        // Other Maxwell (GM108/GM20x) video objects need an MMU v1 context mapping that
+        // `video_object_alloc` does not implement on this branch; do not advertise them.
+        0xc3b0 | 0xc3b7 if matches!(family, ArchFamily::Maxwell1 | ArchFamily::Maxwell2) => None,
         // Only map the media classes through the chip profile for families whose channel
-        // allocation path accepts those IDs (Turing and later). On Kepler/Maxwell/Pascal,
-        // keep the previous pass-through IDs: GM204/GP100 advertise 0xb6b0/0xd0b7 or
-        // 0xc1b0/0xc1b7 under the profile, which their allocator does not accept (#1894).
+        // allocation path accepts those IDs (Turing and later). On Kepler/Pascal,
+        // keep the previous pass-through IDs: GP100 advertises 0xc1b0/0xc1b7 under the
+        // profile, which its allocator does not accept (#1894).
         0xc3b0 => match family {
-            ArchFamily::Kepler
-            | ArchFamily::Maxwell1
-            | ArchFamily::Maxwell2
-            | ArchFamily::Pascal => Some(class),
+            ArchFamily::Kepler | ArchFamily::Pascal => Some(class),
             _ => Some(MediaEngineProfile::for_chip(family, arch[1]).nvdec_class),
         },
         0xc3b7 => match family {
-            ArchFamily::Kepler
-            | ArchFamily::Maxwell1
-            | ArchFamily::Maxwell2
-            | ArchFamily::Pascal => Some(class),
+            ArchFamily::Kepler | ArchFamily::Pascal => Some(class),
             _ => MediaEngineProfile::for_chip(family, arch[1]).nvenc_class,
         },
         other => Some(other),
@@ -489,11 +486,18 @@ mod tests {
                 assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc0b7));
                 continue;
             }
+            if matches!(
+                profile.family,
+                crate::gpu::chip_arch::ArchFamily::Maxwell1
+                    | crate::gpu::chip_arch::ArchFamily::Maxwell2
+            ) {
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), None);
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), None);
+                continue;
+            }
             let legacy = matches!(
                 profile.family,
                 crate::gpu::chip_arch::ArchFamily::Kepler
-                    | crate::gpu::chip_arch::ArchFamily::Maxwell1
-                    | crate::gpu::chip_arch::ArchFamily::Maxwell2
                     | crate::gpu::chip_arch::ArchFamily::Pascal
             );
             let media = MediaEngineProfile::for_chip(profile.family, boot42_impl);
@@ -513,20 +517,23 @@ mod tests {
                 "NVENC class for arch {boot42_arch:#x} impl {boot42_impl:#x}"
             );
         }
-        // #1894 follow-up: GM204 and GP100 keep the legacy media IDs their allocator accepts;
-        // their MediaEngineProfile IDs (0xb6b0/0xd0b7, 0xc1b0/0xc1b7) must not be advertised.
+        // #1894 follow-up: GM204 hides unimplemented Maxwell video classes on this branch, while
+        // GP100 keeps the legacy media IDs its allocator accepts (0xc3b0/0xc3b7 instead of
+        // MediaEngineProfile's 0xc1b0/0xc1b7).
         for (boot42_arch, boot42_impl) in [(0x12u32, 4u32), (0x13, 0)] {
             let arch = [boot42_arch << 4, boot42_impl, 0xa1];
-            assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(0xc3b0));
-            assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc3b7));
             let prof = MediaEngineProfile::for_chip(
                 profile_for(boot42_arch, boot42_impl).unwrap().family,
                 boot42_impl,
             );
             if (boot42_arch, boot42_impl) == (0x12, 4) {
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), None);
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), None);
                 assert_eq!(prof.nvdec_class, 0xb6b0);
                 assert_eq!(prof.nvenc_class, Some(0xd0b7));
             } else {
+                assert_eq!(map_class_for_arch(arch, 0xc3b0), Some(0xc3b0));
+                assert_eq!(map_class_for_arch(arch, 0xc3b7), Some(0xc3b7));
                 assert_eq!(prof.nvdec_class, 0xc1b0);
                 assert_eq!(prof.nvenc_class, Some(0xc1b7));
             }

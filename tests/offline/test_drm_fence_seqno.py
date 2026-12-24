@@ -27,6 +27,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef struct { int v; } spinlock_t;
 typedef struct { int v; } atomic_t;
+struct mutex { int v; };
 struct list_head { int unused; };
 struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; };
@@ -52,6 +53,7 @@ struct nv_rs_gem_object {
 	struct nv_rs_kms_semsurf *semsurf;
 	u64 fence_ctx_id, fence_sem_index, fence_ctx_gen;
 	atomic_t fence_signal_err;
+	struct mutex fence_signal_mutex;
 	bool fence_ctx_closing;
 };
 
@@ -67,6 +69,8 @@ struct nv_rs_gem_object {
 #define spin_lock_init(l) ((l)->v = 0)
 #define spin_lock_irqsave(l, f) ((l)->v++, (f) = 0)
 #define spin_unlock_irqrestore(l, f) ((l)->v--, (void)(f))
+#define mutex_lock(m) ((m)->v++)
+#define mutex_unlock(m) ((m)->v--)
 #define INIT_LIST_HEAD(l) ((l)->unused = 0)
 #define INIT_WORK(w, fn) ((w)->unused = 0, (void)(fn))
 #define INIT_DELAYED_WORK(w, fn) INIT_WORK(&(w)->work, fn)
@@ -105,12 +109,13 @@ static void nv_rs_fence_release(struct dma_fence *f) { (void)f; }
 static void nv_rs_fence_release_work(struct work_struct *w) { (void)w; }
 static void nv_rs_semsurf_timeout_work(struct work_struct *w) { (void)w; abort(); }
 static void nv_rs_prime_poll_work(struct work_struct *w) { (void)w; }
-static void nv_rs_semsurf_waiter_fired(void *ctx) { (void)ctx; }
+static void nv_rs_semsurf_waiter_fired(void *ctx, u32 status) { (void)ctx; (void)status; }
 static void *nv_rs_fence_wq = &nv_rs_fence_wq;
+static bool nv_rs_drm_exiting;
 static spinlock_t nv_rs_active_fences_lock;
 static struct list_head nv_rs_active_fences;
 
-static int register_waiter(struct nv_rs_kms_semsurf *ss, u64 index, u64 value, void (*fn)(void *), void *ctx,
+static int register_waiter(struct nv_rs_kms_semsurf *ss, u64 index, u64 value, void (*fn)(void *, u32), void *ctx,
 			   struct nv_rs_kms_semsurf_waiter **out)
 {
 	static struct nv_rs_kms_semsurf_waiter waiter;
