@@ -3900,10 +3900,7 @@ fn gm200_boot_acr_and_fecs(
         // `_nv033527rm` + `_nv032220rm` + `_nv032224rm`: FECS watchdog timeout (`0x409500 = data`,
         // `0x409504 = method 0x21`, no wait), Maxwell host interrupt enable (`0x409c24 = 0xe0000`),
         // and PGRAPH FE/MEMFMT/MME/SKED/DS/PD/SCC HWW ESR enables.
-        let _ = exec_legacy_mmio_ops(
-            guard,
-            &pre_gsp_boot::fecs_set_watchdog_timeout_mmio(0x3fff_ffff),
-        )?;
+        gm200_set_fecs_watchdog_timeout(guard)?;
         guard.write(0x40_9c24, 0x000e_0000)?;
         guard.write(0x40_4000, 0xc000_0000)?;
         guard.write(0x40_4600, 0xc000_0000)?;
@@ -4005,31 +4002,17 @@ fn gm200_boot_acr_and_fecs(
     // 8. Query real GR context buffer sizes via FECS methods:
     //    `0x10` (MAIN), `0x16` (ZCULL), `0x25` (PM), `0x1a` (PREEMPT)
     //    (`0x409500` = data, `0x409504` = method push, polling mailbox 0 != 0).
-    let query_fecs_size = |guard: &mut LockedGpuRegisters,
-                           query: pre_gsp_boot::FecsCtxSizeQuery|
-     -> Result<u64, i32> {
-        let _ = exec_legacy_mmio_ops(guard, &pre_gsp_boot::fecs_query_ctx_size_mmio(query))?;
-        for _ in 0..50_000 {
-            let v = guard.read(0x40_9800)?;
-            if v != 0 {
-                if v >= 0x1000 && (v & 3) == 0 && !is_pri_fault_word(v) {
-                    return Ok(u64::from(v));
-                }
-                return Err(-5);
-            }
-            unsafe { nv_rs_os_busy_us(1) };
-        }
-        Err(-110)
-    };
-    let main_size = query_fecs_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Main)?;
-    scratch.zcull_ctx_size = query_fecs_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Zcull)?;
+    let main_size = gm200_query_fecs_ctx_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Main)?;
+    scratch.zcull_ctx_size =
+        gm200_query_fecs_ctx_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Zcull)?;
     // Optional PM/PREEMPT queries: stop after an unconfirmed timeout so a late reply to `0x25`
     // cannot be misread as the reply to `0x1a`.
-    match query_fecs_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Pm) {
+    match gm200_query_fecs_ctx_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Pm) {
         Ok(pm_sz) => {
             scratch.pm_ctx_size = pm_sz;
             scratch.preempt_ctx_size =
-                query_fecs_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Preempt).unwrap_or(0);
+                gm200_query_fecs_ctx_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Preempt)
+                    .unwrap_or(0);
         }
         Err(_) => {
             scratch.pm_ctx_size = 0;
@@ -4037,6 +4020,40 @@ fn gm200_boot_acr_and_fecs(
         }
     }
     Ok(main_size)
+}
+
+#[inline(never)]
+fn gm200_set_fecs_watchdog_timeout(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    let _ = exec_legacy_mmio_ops(
+        guard,
+        &nv_rs_core::gpu::legacy_hal::pre_gsp_boot::fecs_set_watchdog_timeout_mmio(0x3fff_ffff),
+    )?;
+    Ok(())
+}
+
+#[inline(never)]
+fn gm200_query_fecs_ctx_size(
+    guard: &mut LockedGpuRegisters,
+    query: nv_rs_core::gpu::legacy_hal::pre_gsp_boot::FecsCtxSizeQuery,
+) -> Result<u64, i32> {
+    let _ = exec_legacy_mmio_ops(
+        guard,
+        &nv_rs_core::gpu::legacy_hal::pre_gsp_boot::fecs_query_ctx_size_mmio(query),
+    )?;
+    for _ in 0..50_000 {
+        let v = guard.read(0x40_9800)?;
+        if v != 0 {
+            if v >= 0x1000
+                && (v & 3) == 0
+                && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v)
+            {
+                return Ok(u64::from(v));
+            }
+            return Err(-5);
+        }
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    Err(-110)
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
