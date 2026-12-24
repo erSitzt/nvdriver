@@ -487,6 +487,23 @@ pub mod mmu_v1 {
         value != u32::MAX && (value >> 20) != 0xbad
     }
 
+    /// TEST ONLY: run GM10x with 64 KiB big pages (`gf100_fb_init_page`, `gm107_ltc_init`).
+    pub fn init_gm10x_big_page_64k_test(
+        chip: ChipId,
+        io: &mut impl crate::gpu::registers::RegisterIo,
+    ) -> Result<(), NvStatus> {
+        if chip.is_maxwell_gen1() {
+            let mmu = io.read32(NV_PFB_PRI_MMU_CTRL)?;
+            let ltc = io.read32(NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL)?;
+            if !valid_bar0(mmu) || !valid_bar0(ltc) {
+                return Err(BAR0_ACCESS_FAILED);
+            }
+            io.write32(NV_PFB_PRI_MMU_CTRL, mmu | MMU_CTRL_VM_PG_SIZE_64K)?;
+            io.write32(NV_PLTCG_LTCS_LTSS_BIG_PAGE_CTRL, ltc & !LTC_BIG_PAGE_128K)?;
+        }
+        Ok(())
+    }
+
     /// Programs GM10x (GM107/GM108) into 128 KiB big-page mode, matching stock 580.178.04
     /// `_nv045759rm` (`defaultBigPageSize = 0x20000`) and MIT nouveau `gf100_fb_init_page` /
     /// `gm107_ltc_init`:

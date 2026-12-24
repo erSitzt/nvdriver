@@ -4735,10 +4735,343 @@ fn prepare_gm107_netlist(
     Some(Gm107NetlistStorage { storage, bytes })
 }
 
+
+/// TEST ONLY, not for upstream: `gf100_gr_init` with GM107 hooks, ported from nouveau (MIT).
+#[cfg(not(nv_rs_edu_guest))]
+struct Nvd20Guard<'a> {
+    guard: &'a mut LockedGpuRegisters,
+    errors: u32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Nvd20Io for Nvd20Guard<'_> {
+    fn rd(&mut self, addr: u32) -> u32 {
+        match self.guard.read(addr) {
+            Ok(v) => v,
+            Err(_) => {
+                self.errors += 1;
+                u32::MAX
+            }
+        }
+    }
+    fn wr(&mut self, addr: u32, val: u32) {
+        if self.guard.write(addr, val).is_err() {
+            self.errors += 1;
+        }
+    }
+    fn udelay(&mut self, us: u32) {
+        unsafe { nv_rs_os_busy_us(us) };
+    }
+}
+
+/// Register access for the NVD-20 sequences.
+trait Nvd20Io {
+    fn rd(&mut self, addr: u32) -> u32;
+    fn wr(&mut self, addr: u32, val: u32);
+    fn udelay(&mut self, us: u32);
+    fn mask(&mut self, addr: u32, m: u32, v: u32) -> u32 {
+        let old = self.rd(addr);
+        self.wr(addr, (old & !m) | v);
+        old
+    }
+}
+
+const NVD20_GPC_MAX: usize = 8;
+/// gm107_gr.ppc_nr
+const NVD20_PPC_NR: usize = 2;
+/// ctxgm107.c gm107_grctx: bundle_size, pagepool_size, attrib/alpha sizes.
+
+const fn nvd20_gpc(g: u32, r: u32) -> u32 {
+    0x50_0000 + g * 0x8000 + r
+}
+const fn nvd20_tpc(g: u32, t: u32, r: u32) -> u32 {
+    0x50_4000 + g * 0x8000 + t * 0x800 + r
+}
+const fn nvd20_ppc(g: u32, p: u32, r: u32) -> u32 {
+    0x50_3000 + g * 0x8000 + p * 0x200 + r
+}
+const fn nvd20_rop(u: u32, r: u32) -> u32 {
+    0x41_0000 + u * 0x400 + r
+}
+
+#[inline]
+fn nvd20_le32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+
+/// GR topology (nouveau gf100_gr_oneinit) and the tile map (gf100_gr_oneinit_tiles).
+#[derive(Clone, Copy)]
+struct Nvd20Topo {
+    pub gpc_nr: u32,
+    pub rop_nr: u32,
+    pub tpc_nr: [u32; NVD20_GPC_MAX],
+    pub tpc_total: u32,
+    pub tpc_max: u32,
+    pub ppc_tpc_mask: [[u32; NVD20_PPC_NR]; NVD20_GPC_MAX],
+    pub ppc_tpc_nr: [[u32; NVD20_PPC_NR]; NVD20_GPC_MAX],
+    pub ppc_mask: [u32; NVD20_GPC_MAX],
+    pub tile: [u8; 32],
+    pub screen_tile_row_offset: u32,
+}
+
+fn nvd20_topology(io: &mut dyn Nvd20Io) -> Nvd20Topo {
+    let mut t = Nvd20Topo {
+        gpc_nr: 0,
+        rop_nr: 0,
+        tpc_nr: [0; NVD20_GPC_MAX],
+        tpc_total: 0,
+        tpc_max: 0,
+        ppc_tpc_mask: [[0; NVD20_PPC_NR]; NVD20_GPC_MAX],
+        ppc_tpc_nr: [[0; NVD20_PPC_NR]; NVD20_GPC_MAX],
+        ppc_mask: [0; NVD20_GPC_MAX],
+        tile: [0xff; 32],
+        screen_tile_row_offset: 3,
+    };
+    let fs = io.rd(0x40_9604);
+    if fs == u32::MAX || fs & 0xfff0_0000 == 0xbad0_0000 {
+        return t;
+    }
+    t.gpc_nr = (fs & 0x1f).min(NVD20_GPC_MAX as u32);
+    t.rop_nr = (fs >> 16) & 0x1f;
+    for g in 0..t.gpc_nr as usize {
+        let n = io.rd(nvd20_gpc(g as u32, 0x2608)) & 0x1f;
+        t.tpc_nr[g] = n;
+        t.tpc_max = t.tpc_max.max(n);
+        t.tpc_total += n;
+        for p in 0..NVD20_PPC_NR {
+            let m = io.rd(nvd20_gpc(g as u32, 0x0c30 + p as u32 * 4));
+            if m == 0 || m & 0xfff0_0000 == 0xbad0_0000 {
+                continue;
+            }
+            t.ppc_tpc_mask[g][p] = m;
+            t.ppc_mask[g] |= 1 << p;
+            t.ppc_tpc_nr[g][p] = (m & 0xff).count_ones();
+        }
+    }
+    t.screen_tile_row_offset = match t.tpc_total {
+        15 => 6,
+        14 => 5,
+        13 => 2,
+        11 => 7,
+        10 => 6,
+        7 | 5 => 1,
+        3 => 2,
+        2 | 1 => 1,
+        n => {
+            let primes = [3u32, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61];
+            primes.iter().copied().find(|p| n % p != 0).unwrap_or(3)
+        }
+    };
+    let gn = t.gpc_nr as usize;
+    if gn == 0 || t.tpc_total == 0 {
+        return t;
+    }
+    let mut gpc_map = [0usize; NVD20_GPC_MAX];
+    for (i, m) in gpc_map.iter_mut().enumerate().take(gn) {
+        *m = i;
+    }
+    loop {
+        let mut sorted = true;
+        for i in 0..gn - 1 {
+            if t.tpc_nr[gpc_map[i + 1]] > t.tpc_nr[gpc_map[i]] {
+                gpc_map.swap(i, i + 1);
+                sorted = false;
+            }
+        }
+        if sorted {
+            break;
+        }
+    }
+    let mul = if (t.gpc_nr * t.tpc_max) & 1 != 0 { 2i64 } else { 1 };
+    let comm = i64::from(t.gpc_nr) * i64::from(t.tpc_max) * mul;
+    let mut init_frac = [0i64; NVD20_GPC_MAX];
+    let mut run_err = [0i64; NVD20_GPC_MAX];
+    for i in 0..gn {
+        init_frac[i] = i64::from(t.tpc_nr[gpc_map[i]]) * i64::from(t.gpc_nr) * mul;
+        let init_err = i as i64 * i64::from(t.tpc_max) * mul - comm / 2;
+        run_err[i] = init_frac[i] + init_err;
+    }
+    let mut i = 0usize;
+    let mut guard = 0u32;
+    while i < t.tpc_total as usize && i < 32 && guard < 10_000 {
+        for j in 0..gn {
+            if i >= 32 {
+                break;
+            }
+            if run_err[j] * 2 >= comm {
+                t.tile[i] = gpc_map[j] as u8;
+                i += 1;
+                run_err[j] += init_frac[j] - comm;
+            } else {
+                run_err[j] += init_frac[j];
+            }
+        }
+        guard += 1;
+    }
+    t
+}
+
+/// nouveau gf100_gr_wait_idle, reduced to the GR busy bit (0x40060c bit 0), up to 2 s. Returns microseconds waited,
+/// or u32::MAX on timeout.
+fn nvd20_wait_idle(io: &mut dyn Nvd20Io) -> u32 {
+    let mut waited = 0u32;
+    loop {
+        let _ = io.rd(0x40_0700);
+        let busy = io.rd(0x40_060c);
+        if busy & 1 == 0 || busy == u32::MAX {
+            return waited;
+        }
+        if waited >= 2_000_000 {
+            return u32::MAX;
+        }
+        io.udelay(10);
+        waited += 10;
+    }
+}
+
+/// Polls `addr` until `done(value)`, up to 2 s; returns (value, microseconds or u32::MAX on timeout).
+fn nvd20_poll(io: &mut dyn Nvd20Io, addr: u32, done: &dyn Fn(u32) -> bool) -> (u32, u32) {
+    let mut waited = 0u32;
+    loop {
+        let v = io.rd(addr);
+        if done(v) {
+            return (v, waited);
+        }
+        if waited >= 2_000_000 {
+            return (v, u32::MAX);
+        }
+        io.udelay(10);
+        waited += 10;
+    }
+}
+
+/// gf117_gr_init_zcull (gm107_gr has no gpc/tpc litter values, so 32 tiles).
+fn nvd20_zcull(io: &mut dyn Nvd20Io, t: &Nvd20Topo) {
+    let total = t.tpc_total.max(1);
+    let magic = 0x0080_0000u32.div_ceil(total);
+    let mut bank = [0u32; NVD20_GPC_MAX];
+    let mut i = 0usize;
+    while i < 32 {
+        let mut data = 0u32;
+        let mut j = 0usize;
+        while j < 8 && i + j < t.tpc_total as usize {
+            let g = (t.tile[i + j] as usize).min(NVD20_GPC_MAX - 1);
+            data |= bank[g] << (j * 4);
+            bank[g] += 1;
+            j += 1;
+        }
+        io.wr(0x41_8980 + (i as u32 / 8) * 4, data);
+        i += 8;
+    }
+    for g in 0..t.gpc_nr {
+        io.wr(nvd20_gpc(g, 0x0914), (t.screen_tile_row_offset << 8) | t.tpc_nr[g as usize]);
+        io.wr(nvd20_gpc(g, 0x0910), 0x0004_0000 | t.tpc_total);
+        io.wr(nvd20_gpc(g, 0x0918), magic);
+    }
+    io.wr(0x41_bfd4, magic);
+}
+
+/// R2: nouveau gf100_gr_init with gm107_gr's hooks, up to (not including) gf100_gr_init_ctxctl. `nonctx` is NVIDIA's
+/// sw_nonctx list, 8-byte (address, value) pairs. Returns (pairs written, wait-idle microseconds or u32::MAX).
+fn nvd20_gr_init(io: &mut dyn Nvd20Io, t: &Nvd20Topo, nonctx: &[u8]) -> (u32, u32) {
+    io.mask(0x40_0500, 0x0001_0001, 0);
+    // gm107_gr_init_gpc_mmu; fb->mmu_wr/mmu_rd (>> 8) are what gf100_fb_init puts in 0x100cc8/0x100ccc
+    // TEST: follow 0x100c80 bit 0 (64 KiB big pages)
+    let big = io.rd(0x10_0c80) & 1;
+    io.wr(0x41_8880, big);
+    io.wr(0x41_8890, 0);
+    io.wr(0x41_8894, 0);
+    let (mmu_wr, mmu_rd) = (io.rd(0x10_0cc8), io.rd(0x10_0ccc));
+    io.wr(0x41_88b4, mmu_wr);
+    io.wr(0x41_88b8, mmu_rd);
+    let mut pairs = 0u32;
+    for e in nonctx.chunks_exact(8) {
+        io.wr(nvd20_le32(e, 0), nvd20_le32(e, 4));
+        pairs += 1;
+    }
+    let idle = nvd20_wait_idle(io);
+    // gk104_gr_init_vsc_stream_master, gf117_gr_init_zcull, gf100_gr_init_num_active_ltcs, gk104_gr_init_rop_active_fbps
+    io.wr(nvd20_gpc(0, 0x3018), 1);
+    nvd20_zcull(io, t);
+    let ltcs = io.rd(0x10_0800);
+    io.wr(0x41_88ac, ltcs);
+    let fbps = io.rd(0x12_0074) & 0xf;
+    io.mask(0x40_8850, 0xf, fbps);
+    io.mask(0x40_8958, 0xf, fbps);
+    io.wr(0x40_0500, 0x0001_0001);
+    io.wr(0x40_0100, 0xffff_ffff);
+    io.wr(0x40_0124, 0x0000_0002);
+    // gf100_gr_init_fecs_exceptions (firmware)
+    io.wr(0x40_9c24, 0x000e_0000);
+    io.wr(0x40_4000, 0xc000_0000);
+    io.wr(0x40_4600, 0xc000_0000);
+    io.wr(0x40_8030, 0xc000_0000);
+    io.wr(0x40_6018, 0xc000_0000);
+    io.wr(0x40_4490, 0xc000_0000);
+    // gk104_gr_init_sked_hww_esr
+    io.wr(0x40_7020, 0x4000_0000);
+    io.wr(0x40_5840, 0xc000_0000);
+    io.wr(0x40_5844, 0x00ff_ffff);
+    // gf100_gr_init_419cc0
+    io.mask(0x41_9cc0, 0x8, 0x8);
+    for g in 0..t.gpc_nr {
+        for tpc in 0..t.tpc_nr[g as usize] {
+            io.wr(nvd20_tpc(g, tpc, 0x48c), 0xc000_0000);
+        }
+    }
+    // gk104_gr_init_ppc_exceptions
+    for g in 0..t.gpc_nr {
+        for p in 0..NVD20_PPC_NR as u32 {
+            if t.ppc_mask[g as usize] & (1 << p) != 0 {
+                io.wr(nvd20_ppc(g, p, 0x038), 0xc000_0000);
+            }
+        }
+    }
+    for g in 0..t.gpc_nr {
+        io.wr(nvd20_gpc(g, 0x0420), 0xc000_0000);
+        io.wr(nvd20_gpc(g, 0x0900), 0xc000_0000);
+        io.wr(nvd20_gpc(g, 0x1028), 0xc000_0000);
+        io.wr(nvd20_gpc(g, 0x0824), 0xc000_0000);
+        for tpc in 0..t.tpc_nr[g as usize] {
+            io.wr(nvd20_tpc(g, tpc, 0x508), 0xffff_ffff);
+            io.wr(nvd20_tpc(g, tpc, 0x50c), 0xffff_ffff);
+            // gf100_gr_init_tex_hww_esr
+            io.wr(nvd20_tpc(g, tpc, 0x224), 0xc000_0000);
+            io.wr(nvd20_tpc(g, tpc, 0x084), 0xc000_0000);
+            // gm107_gr_init_504430, gm107_gr_init_shader_exceptions
+            io.wr(nvd20_tpc(g, tpc, 0x430), 0xc000_0000);
+            io.wr(nvd20_tpc(g, tpc, 0x644), 0x00df_fffe);
+            io.wr(nvd20_tpc(g, tpc, 0x64c), 0x0000_0005);
+        }
+        io.wr(nvd20_gpc(g, 0x2c90), 0xffff_ffff);
+        io.wr(nvd20_gpc(g, 0x2c94), 0xffff_ffff);
+    }
+    // gf100_gr_init_rop_exceptions
+    for r in 0..t.rop_nr {
+        io.wr(nvd20_rop(r, 0x144), 0x4000_0000);
+        io.wr(nvd20_rop(r, 0x070), 0x4000_0000);
+        io.wr(nvd20_rop(r, 0x204), 0xffff_ffff);
+        io.wr(nvd20_rop(r, 0x208), 0xffff_ffff);
+    }
+    io.wr(0x40_0108, 0xffff_ffff);
+    io.wr(0x40_0138, 0xffff_ffff);
+    io.wr(0x40_0118, 0xffff_ffff);
+    io.wr(0x40_0130, 0xffff_ffff);
+    // gf100_gr_init_exception2, gm107_gr_init_400054
+    io.wr(0x40_011c, 0xffff_ffff);
+    io.wr(0x40_0134, 0xffff_ffff);
+    io.wr(0x40_0054, 0x2c35_0f63);
+    (pairs, idle)
+}
+
+
 #[inline(never)]
 fn boot_gm107_netlist_fecs(
     guard: &mut LockedGpuRegisters,
     netlist: &Gm107NetlistStorage,
+    pci: *mut core::ffi::c_void,
+    extra: &mut [u64; 3],
+    geometry: &mut ([u8; 32], u8, u8),
 ) -> Result<Option<u64>, i32> {
     use nv_rs_core::gpu::legacy_hal::{
         chip::ChipId,
@@ -4748,15 +5081,47 @@ fn boot_gm107_netlist_fecs(
     let Ok(images) = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()) else {
         return Ok(None);
     };
-    let result = pre_gsp_boot::boot_gm107_fecs_gpccs(
-        ChipId::Gm107,
-        &images,
-        &mut McRegisters(guard),
-        &mut |us| {
-            // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
-            unsafe { nv_rs_os_busy_us(us) }
-        },
-    );
+    let mut delay = |us| {
+        // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
+        unsafe { nv_rs_os_busy_us(us) }
+    };
+    let mut result =
+        pre_gsp_boot::reset_gm107_gr_and_wait_scrub(ChipId::Gm107, &mut McRegisters(guard), &mut delay)
+            .map(|()| pre_gsp_boot::Gm107FecsSizes { main_ctx: 0, zcull_ctx: 0, pm_ctx: 0 });
+    if result.is_ok() {
+        let nonctx = nv_rs_core::gpu::gr_netlist::Netlist::parse(
+            netlist.bytes(),
+            nv_rs_core::gpu::gr_netlist::Limits { max_bytes: netlist.bytes, max_regions: 4096 },
+        )
+        .ok()
+        .and_then(|nl| nl.get(6))
+        .map_or(&[][..], |r| r.bytes);
+        let mut io = Nvd20Guard { guard: &mut *guard, errors: 0 };
+        let topo = nvd20_topology(&mut io);
+        let (pairs, idle) = nvd20_gr_init(&mut io, &topo, nonctx);
+        let errors = io.errors;
+        for (slot, &count) in geometry.0.iter_mut().zip(topo.tpc_nr.iter()) {
+            *slot = count as u8;
+        }
+        geometry.1 = topo.gpc_nr as u8;
+        geometry.2 = topo.tpc_total as u8;
+        unsafe {
+            nv_rs_bringup_note(pci, 0x4d31_0701, topo.gpc_nr | topo.tpc_total << 8 | topo.rop_nr << 16);
+            nv_rs_bringup_note(pci, 0x4d31_0702, topo.ppc_tpc_mask[0][0] | topo.ppc_tpc_mask[0][1] << 16);
+            nv_rs_bringup_note(pci, 0x4d31_0703, pairs);
+            nv_rs_bringup_note(pci, 0x4d31_0704, idle);
+            nv_rs_bringup_note(pci, 0x4d31_0705, errors);
+        }
+        result = pre_gsp_boot::load_and_start_gm107_fecs_gpccs(
+            ChipId::Gm107,
+            &images,
+            &mut McRegisters(guard),
+            &mut delay,
+        );
+    }
+    if let Ok(sizes) = &result {
+        *extra = [u64::from(sizes.zcull_ctx), u64::from(sizes.pm_ctx), 0];
+    }
     pre_gsp_boot::gm107_netlist_step4_outcome(result).map_err(|err| match err {
         Gm107FecsError::ScrubTimeout
         | Gm107FecsError::ReadyTimeout
@@ -5073,6 +5438,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let mut gm200_scratch = Gm200GrScratchGuard(core::ptr::null_mut());
     let mut gm200_acr_scratch = LegacyAcrScratchGuard(core::ptr::null_mut());
     let mut gm200_fecs_ready = false;
+    let mut gm107_extra = [0u64; 3];
+    let mut gm107_geometry = ([0u8; 32], 0u8, 0u8);
     let mut gm200_wpr1_locked = false;
     let mut runtime_vram_bytes = vram_bytes;
 
@@ -5092,7 +5459,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // selects 128 KiB big pages globally at init (`_nv045759rm`, #1337): clear `0x100c80`
         // bit 0 and set broadcast LTC `0x17e264` bit 1 before any page directory is bound.
         if runtime && profile.id.is_maxwell_gen1() {
-            nv_rs_core::gpu::legacy_hal::mmu_v1::init_gm10x_big_page_128k(
+            nv_rs_core::gpu::legacy_hal::mmu_v1::init_gm10x_big_page_64k_test(
                 profile.id,
                 &mut McRegisters(&mut guard),
             )
@@ -5253,7 +5620,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // passing 0 to `activate_legacy` when FECS returns no plausible size so bit 0 of
         // `gr_ctx_measured_mask` is not marked for the `0x18_0000` fallback.
         let netlist_ctx_size = if let Some(netlist) = gm107_netlist.as_ref() {
-            boot_gm107_netlist_fecs(&mut guard, netlist)?
+            boot_gm107_netlist_fecs(
+                &mut guard,
+                netlist,
+                pci,
+                &mut gm107_extra,
+                &mut gm107_geometry,
+            )?
         } else {
             None
         };
@@ -5350,6 +5723,24 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     gpc_count: s.gpc_count,
                     tpc_count: s.tpc_count,
                 })
+            } else if let Some(netlist) = gm107_netlist.as_ref().filter(|_| gm107_netlist_booted) {
+                nv_rs_core::gpu::gr_netlist::Netlist::parse(
+                    netlist.bytes(),
+                    nv_rs_core::gpu::gr_netlist::Limits {
+                        max_bytes: netlist.bytes,
+                        max_regions: 4096,
+                    },
+                )
+                .ok()
+                .map(|nl| nv_rs_core::gpu::gr_golden::GoldenRegions {
+                    sw_bundle_init: nl.get(4).map_or(&[][..], |r| r.bytes),
+                    sw_ctx_load: nl.get(5).map_or(&[][..], |r| r.bytes),
+                    sw_method_init: nl.get(7).map_or(&[][..], |r| r.bytes),
+                    sw_veid_bundle_init: &[],
+                    gpc_tpc_counts: gm107_geometry.0,
+                    gpc_count: gm107_geometry.1,
+                    tpc_count: gm107_geometry.2,
+                })
             } else {
                 None
             };
@@ -5357,7 +5748,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let s = &*gm200_scratch.0;
                 [s.zcull_ctx_size, s.pm_ctx_size, s.preempt_ctx_size]
             } else {
-                [0; 3]
+                gm107_extra
             };
             let activate_res = crate::rmapi_node::activate_legacy_runtime(
                 pci,
