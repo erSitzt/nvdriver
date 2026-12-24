@@ -1982,13 +1982,21 @@ fn apply_opt_in_pcie_gen_override_with_req_gen<R: nv_rs_core::gpu::registers::Re
     )>,
     nv_rs_core::gpu::pcie_bif::LegacyBifError,
 > {
+    // SAFETY: `pci` is the valid `struct pci_dev *` (or null in unit tests, which the C helper
+    // handles by returning 0) passed by the active adapter start path.
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
     nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
         req_gen,
         device_max,
         upstream_raw,
-        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
-        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        || {
+            // SAFETY: `pci` remains valid for the duration of this synchronous PCIe override call.
+            unsafe { nv_rs_pci_upstream_get_target_gen(pci) }
+        },
+        |target_gen| {
+            // SAFETY: `pci` remains valid for the duration of this synchronous PCIe override call.
+            unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) }
+        },
         io,
         delay_us,
     )

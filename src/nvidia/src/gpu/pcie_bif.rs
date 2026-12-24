@@ -933,7 +933,7 @@ impl PcieBifState {
     /// Restores the endpoint's saved `NV_XVE_LINK_CONTROL_STATUS_2` target and, if a retrain had
     /// already been kicked off, waits for any in-flight training to clear before issuing a
     /// recovery retrain strobe (and when `wait_for_settle` is true, verifies the link settles
-    /// back to `<= orig_negotiated` speed).
+    /// back to `orig_negotiated` speed).
     fn rollback_endpoint_target(
         io: &mut impl RegisterIo,
         orig_lcs2: u32,
@@ -961,7 +961,7 @@ impl PcieBifState {
                 let settled = Self::wait_for_link_training_clear(io, delay_us)?;
                 let after =
                     PcieSpeed::from_raw(((settled >> 16) & 0xf) as u8).ok_or(NvStatus(0x56))?;
-                if after > orig_negotiated {
+                if after != orig_negotiated {
                     return Err(NvStatus(0x65));
                 }
             }
@@ -985,7 +985,9 @@ impl PcieBifState {
         .map_err(|e| (e, None))?;
         let mut retrain_triggered = false;
         let res = (|| {
-            let cur1 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
+            // Wait for any unrelated in-flight training to clear before issuing the forward
+            // retrain strobe so hardware does not ignore the strobe.
+            let cur1 = Self::wait_for_link_training_clear(io, delay_us)?;
             io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
             retrain_triggered = true;
             let settled = Self::wait_for_link_training_clear(io, delay_us)?;
@@ -1139,6 +1141,15 @@ mod tests {
         }
     }
 
+    // Shared LCS / LCS2 register-read dispatch for override and BIF test fixtures (AGENTS.md §4).
+    fn read_lcs_pair(offset: u32, lcs: u32, lcs2: u32) -> Result<u32, NvStatus> {
+        match offset {
+            NV_XVE_LINK_CONTROL_STATUS => Ok(lcs),
+            NV_XVE_LINK_CONTROL_STATUS_2 => Ok(lcs2),
+            _ => Ok(0),
+        }
+    }
+
     struct MockBifRegs {
         lcs: u32,
         lcs2: u32,
@@ -1146,11 +1157,7 @@ mod tests {
 
     impl RegisterIo for MockBifRegs {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            match offset {
-                NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
-                NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
-                _ => Ok(0),
-            }
+            read_lcs_pair(offset, self.lcs, self.lcs2)
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             match offset {
@@ -1421,15 +1428,6 @@ mod tests {
         assert_eq!(gen5_writes, 0);
         assert_eq!(gen5_upstream_tls, 5);
         assert_eq!(gen5_regs.lcs2, 5);
-
-        // Shared LCS / LCS2 register-read dispatch for simple override fixtures (AGENTS.md §4).
-        fn read_lcs_pair(offset: u32, lcs: u32, lcs2: u32) -> Result<u32, NvStatus> {
-            match offset {
-                NV_XVE_LINK_CONTROL_STATUS => Ok(lcs),
-                NV_XVE_LINK_CONTROL_STATUS_2 => Ok(lcs2),
-                _ => Ok(0),
-            }
-        }
 
         // Timed-out retrain must roll back both GPU lcs2 and upstream bridge TLS to Gen1,
         // and report recovery retrain timeout in `cleanup_status`.
@@ -3057,11 +3055,7 @@ mod tests {
         }
         impl RegisterIo for StuckAfterRetrainRegs {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                match offset {
-                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
-                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
-                    _ => Ok(0),
-                }
+                read_lcs_pair(offset, self.lcs, self.lcs2)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
                 match offset {
@@ -3178,11 +3172,7 @@ mod tests {
         }
         impl RegisterIo for PartialPromotionRegs {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                match offset {
-                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
-                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
-                    _ => Ok(0),
-                }
+                read_lcs_pair(offset, self.lcs, self.lcs2)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
                 match offset {
@@ -3248,11 +3238,7 @@ mod tests {
         }
         impl RegisterIo for FailRetrainRegs {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                match offset {
-                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
-                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
-                    _ => Ok(0),
-                }
+                read_lcs_pair(offset, self.lcs, self.lcs2)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
                 if offset == NV_XVE_LINK_CONTROL_STATUS_2 {
@@ -3670,11 +3656,7 @@ mod tests {
         }
         impl RegisterIo for HighTargetGen1Mock {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                Ok(match offset {
-                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
-                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
-                    _ => 0,
-                })
+                read_lcs_pair(offset, self.lcs, self.lcs2)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
                 match offset {
@@ -3723,5 +3705,141 @@ mod tests {
         assert_eq!(mock.retrains, 2);
         assert_eq!(mock.lcs2, 0xa3);
         assert_eq!(bridge_tls, 1);
+    }
+
+    #[test]
+    fn override_rollback_rejects_downgrade_below_original_negotiated_speed() {
+        struct DowngradeOnRollbackMock {
+            lcs: u32,
+            lcs2: u32,
+            retrains: usize,
+        }
+        impl RegisterIo for DowngradeOnRollbackMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                read_lcs_pair(offset, self.lcs, self.lcs2)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_LINK_CONTROL_STATUS if (value & LINK_CTRL_RETRAIN_BIT) != 0 => {
+                        self.retrains += 1;
+                        // Forward Gen3 attempt stays at Gen2 (shortfall); rollback drops to Gen1.
+                        self.lcs = if self.retrains == 1 {
+                            (16 << 20) | (2 << 16)
+                        } else {
+                            (16 << 20) | (1 << 16)
+                        };
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = DowngradeOnRollbackMock {
+            lcs: (16 << 20) | (2 << 16), // negotiated Gen2
+            lcs2: 2,
+            retrains: 0,
+        };
+        let mut bridge_tls = 2u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 2,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut mock,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(LegacyBifError {
+                status: NvStatus(0x65),
+                cleanup_status: Some(NvStatus(0x65)),
+            })
+        );
+        assert_eq!(mock.retrains, 2);
+        assert_eq!(mock.lcs2, 2);
+        assert_eq!(bridge_tls, 2);
+    }
+
+    #[test]
+    fn retrain_waits_for_idle_before_forward_retrain_strobe() {
+        struct InterleavedTrainingMock {
+            lcs: u32,
+            lcs2: u32,
+            busy_reads_after_lcs2_write: u32,
+            strobed_while_busy: bool,
+            retrains: u32,
+        }
+        impl RegisterIo for InterleavedTrainingMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.busy_reads_after_lcs2_write > 0 {
+                            self.busy_reads_after_lcs2_write -= 1;
+                            if self.busy_reads_after_lcs2_write == 0 {
+                                self.lcs &= !LINK_STATUS_TRAINING_BIT;
+                            }
+                        }
+                        Ok(self.lcs)
+                    }
+                    _ => read_lcs_pair(offset, self.lcs, self.lcs2),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2 = value;
+                        // Simulate unrelated link training starting after the initial settled
+                        // sample and before the forward retrain strobe.
+                        if (value & 0xf) == 3 {
+                            self.lcs |= LINK_STATUS_TRAINING_BIT;
+                            self.busy_reads_after_lcs2_write = 3;
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if (value & LINK_CTRL_RETRAIN_BIT) != 0 => {
+                        if (self.lcs & LINK_STATUS_TRAINING_BIT) != 0 {
+                            self.strobed_while_busy = true;
+                        }
+                        self.retrains += 1;
+                        self.lcs = (16 << 20) | ((self.lcs2 & 0xf) << 16);
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = InterleavedTrainingMock {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            busy_reads_after_lcs2_write: 0,
+            strobed_while_busy: false,
+            retrains: 0,
+        };
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut mock,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert!(!mock.strobed_while_busy);
+        assert_eq!(mock.retrains, 1);
+        assert_eq!(bridge_tls, 3);
     }
 }
