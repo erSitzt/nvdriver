@@ -5637,7 +5637,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 match nv_rs_runtime_park_wait(pci) {
                     0 => break,
                     1 => {
-                        nv_rs_runtime_gr_reset_complete(pci, -95);
+                        // GM107: reset PGRAPH and start FECS/GPCCS again from the netlist of the
+                        // cold start. The golden image in VRAM stays valid.
+                        let rc = match gm107_netlist.as_ref().filter(|_| gm107_netlist_booted) {
+                            Some(netlist) => lease.lock_register_io().and_then(|mut guard| {
+                                let (mut extra, mut geometry) = ([0u64; 3], ([0u8; 32], 0u8, 0u8));
+                                boot_gm107_netlist_fecs(
+                                    &mut guard, netlist, pci, &mut extra, &mut geometry,
+                                )
+                                .and_then(|size| size.map(|_| ()).ok_or(-5))
+                            }),
+                            None => Err(-95),
+                        };
+                        nv_rs_runtime_gr_reset_complete(pci, rc.err().unwrap_or(0));
                         crate::rmapi_engine::notify_gr_reset_complete(pci);
                     }
                     2 => {
