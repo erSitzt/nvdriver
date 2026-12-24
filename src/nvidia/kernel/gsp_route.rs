@@ -5673,8 +5673,25 @@ pub(crate) fn post(
                 if rd(top, 24) == 0 && owner == KERNEL_MODESET_OWNER {
                     register_fast_semsurf(node, rd(top, 0), rd(top, 8));
                 }
+            } else {
+                // NVOS55: hClient +0, hClientSrc +12, hObjectSrc +16, status +24
+                trace(
+                    b"dup refused (dst client, src client, src object, status)\0",
+                    rd(top, 0),
+                    rd(top, 12),
+                    rd(top, 16),
+                    rd(top, 24),
+                );
             }
         }
+        // NVOS57: hObject +4, RS_SHARE_POLICY target +8, type (u16) and action (u8) +16, status +20
+        0x35 if top.len() >= 24 => trace(
+            b"share (object, target, type | action << 16, status)\0",
+            rd(top, 4),
+            rd(top, 8),
+            rd(top, 16),
+            rd(top, 20),
+        ),
         // NV_ESC_RM_ALLOC_CONTEXT_DMA2 (`0x54`): 100% host-side in 580.196.07 (`ctxdmaConstruct_IMPL`);
         // display channels reference `0x0002` solely through host-managed `disp_instmem_pa` and
         // `0x2080_0a58` (`kdispSetPushBufferParamsToPhysical_IMPL`), avoiding per-frame GSP RPCs.
@@ -7473,9 +7490,10 @@ fn post_alloc_virtual_sparse(
         // Only allow the caller to drop the VA reservation when every partial sparse
         // entry has been cleared, flushed, and TLB-invalidated; otherwise keep the VA
         // range reserved so it cannot be reused while stale sparse PTEs remain live.
-        let safe_to_drop = g.mem.unsparsify_range(root, range.base, len).is_ok()
-            && g.fb_flush().is_ok()
-            && g.mem.tlb_invalidate(root).is_ok();
+        let unsparsified = g.mem.unsparsify_range(root, range.base, len).is_ok();
+        let invalidated = g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+        g.mem.retire_detached_tables(root, invalidated);
+        let safe_to_drop = unsparsified && invalidated;
         return Some((st, safe_to_drop));
     }
     trace(
@@ -7565,6 +7583,8 @@ fn pre_free_virtual_sparse(
     let res = g.mem.unsparsify_range(root, range.base, len);
     let flush_ok = g.fb_flush().is_ok();
     let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
+    // tables the free detached are reused only once the GPU's TLB has dropped them
+    g.mem.retire_detached_tables(root, flush_ok && tlb_ok);
     if res.is_err() || !flush_ok || !tlb_ok {
         // Restore sparse PDE/PTE entries on the retained `FLAG_SPARSE` object so subsequent
         // GPU accesses continue to receive sparse zero-fill rather than faulting while the
@@ -13299,11 +13319,15 @@ pub(crate) fn ga10x_unmap_root(
             g.mem.unsparsify_range(root, va, size).is_err()
         };
         if failed {
-            let _ = g.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
+            let flush_ok = g.fb_flush().is_ok();
+            let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
+            g.mem.retire_detached_tables(root, flush_ok && tlb_ok);
             return Some(nv_rs_core::rmapi::status::NO_MEMORY);
         }
-        if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+        let invalidated = g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+        // tables the unsparsify detached are reused only once the GPU's TLB has dropped them
+        g.mem.retire_detached_tables(root, invalidated);
+        if !invalidated {
             return Some(nv_rs_core::rmapi::status::TIMEOUT);
         }
         return Some(nv_rs_core::rmapi::status::OK);

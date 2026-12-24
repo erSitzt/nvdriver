@@ -716,6 +716,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_bar1_static_clear(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_note_kernel_status(escape: u32, id: u32, status: u32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_dyn_bar1_is_live(gpu_id: u32) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_drop_revoked_dmabuf_pins(gpu_id: u32);
@@ -7809,6 +7811,7 @@ pub(crate) fn check_uvm_kinds(
         kernel_mapped: false,
         shared: false,
         pte_kind,
+        spilled: false,
     };
     let video = |pte_kind| Backing::Video {
         offset: 0x1_0000,
@@ -8448,6 +8451,19 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 );
                 facts.primary_device = gpu.reserved & 1 != 0;
                 facts.pci_class = gpu.pci_class;
+                #[cfg(nv_rs_edu_guest)]
+                {
+                    unsafe extern "C" {
+                        fn vm_small_video_heap() -> bool;
+                    }
+                    // The second EDU pass has a heap too small for the spill request.
+                    if vm_small_video_heap() {
+                        facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion {
+                            base: 0x1000_0000,
+                            last: 0x1000_ffff,
+                        });
+                    }
+                }
                 #[cfg(not(nv_rs_edu_guest))]
                 {
                     facts.props.unlock_nvenc_sessions = crate::gsp_route::unlock_nvenc_sessions();
@@ -9442,6 +9458,32 @@ unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
     }
 }
 
+/// # Safety
+/// Caller holds the node mutex and supplies the identity saved by NVOS32.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_rollback_os_desc(
+    node: *mut Node,
+    client: u32,
+    handle: u32,
+    created_id: u64,
+) {
+    if !valid(node) {
+        return;
+    }
+    unsafe {
+        (*node).rollback_os_desc(
+            &mut KernelOs,
+            #[cfg(not(nv_rs_edu_guest))]
+            &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+            #[cfg(nv_rs_edu_guest)]
+            &mut nv_rs_core::rmapi::channel::NoEngine,
+            client,
+            handle,
+            created_id,
+        );
+    }
+}
+
 /// Decodes a copied ioctl request before the node mutex is acquired.
 ///
 /// # Safety
@@ -9467,6 +9509,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_os_desc_request(
             status: 0,
             writable: request.writable,
             taken: false,
+            created_id: 0,
         });
     }
     true
@@ -10682,6 +10725,100 @@ impl Drop for FastNonstallSyncGuard {
     }
 }
 
+/// The escape, block length, control-node flag and parameter block of a kernel-client RM op
+/// (`ops_cmd`: op number at +0, the NVOS block or, for NVOS32, a pointer to it at +8; see
+/// [`execute_kernel_rmapi_op`]). `None` for an op this table does not route or a null NVOS32 pointer.
+unsafe fn kernel_op_block(ops_cmd: *mut core::ffi::c_void) -> Option<(u32, usize, bool, *mut u8)> {
+    unsafe {
+        let (escape, top_len, control_node, is_ptr) = match *(ops_cmd as *const u32) {
+            0x00 => (0x29u32, 0x10usize, true, false), // NVOS00 -> NV_ESC_RM_FREE
+            0x02 => (0x27u32, 0x38usize, false, false), // NVOS02 -> NV_ESC_RM_ALLOC_MEMORY
+            0x15 => (0x2bu32, 0x30usize, true, false), // NVOS64 -> NV_ESC_RM_ALLOC
+            0x20 => (0x4au32, 0xb8usize, true, true),  // NVOS32* -> NV_ESC_RM_VID_HEAP_CONTROL
+            0x21 => (0x4eu32, 0x38usize, true, false), // NVOS33 -> NV_ESC_RM_MAP_MEMORY
+            0x22 => (0x4fu32, 0x20usize, true, false), // NVOS34 -> NV_ESC_RM_UNMAP_MEMORY
+            0x27 => (0x54u32, 0x38usize, true, false), // NVOS39 -> NV_ESC_RM_ALLOC_CONTEXT_DMA2
+            0x2e => (0x57u32, 0x40usize, true, false), // NVOS46 -> NV_ESC_RM_MAP_MEMORY_DMA
+            0x2f => (0x58u32, 0x30usize, true, false), // NVOS47 -> NV_ESC_RM_UNMAP_MEMORY_DMA
+            0x31 => (0x59u32, 0x10usize, true, false), // NVOS49 -> NV_ESC_RM_BIND_CONTEXT_DMA
+            0x36 => (0x2au32, 0x20usize, true, false), // NVOS54 -> NV_ESC_RM_CONTROL
+            0x37 => (0x34u32, 0x1cusize, true, false), // NVOS55 -> NV_ESC_RM_DUP_OBJECT
+            0x3e => (0x35u32, 0x18usize, true, false), // NVOS57 -> NV_ESC_RM_SHARE
+            _ => return None,
+        };
+        let top_ptr = if is_ptr {
+            *((ops_cmd as *const u8).add(8) as *const u64) as *mut u8
+        } else {
+            (ops_cmd as *mut u8).add(8)
+        };
+        (!top_ptr.is_null()).then_some((escape, top_len, control_node, top_ptr))
+    }
+}
+
+/// NVOS61 (`Nv04AddVblankCallbackKernel`) is handled in `modeset_ffi`, not by
+/// [`kernel_op_block`]. Layout: `ops_cmd + 8`, 0x38 bytes, status at +0x34
+/// (`NVOS61_PARAMETERS` in ogkm-620.85.02 `nvos.h`).
+const NVOS61_OP: u32 = 0x3d;
+const NVOS61_LEN: usize = 0x38;
+const NVOS61_STATUS: usize = 0x34;
+
+/// Whether `status` is a failure of the kernel-client op, not success or an answer its caller expects.
+fn kernel_status_is_failure(escape: u32, id: u32, status: u32) -> bool {
+    match (escape, id, status) {
+        (_, _, 0) => false,
+        // NV_SEMAPHORE_SURFACE_CTRL_CMD_REGISTER_WAITER on a value already reached
+        // (NV_ERR_ALREADY_SIGNALLED); the caller then signals at once.
+        (0x2a, 0x00da_0003, 0x7b) => false,
+        // NV_ESC_RM_FREE of an object that is already gone (NV_ERR_OBJECT_NOT_FOUND). Stock answers NV_OK
+        // (RS_COMPATABILITY_MODE in serverFreeResourceTreeLockAndFindResource, ogkm-620.85.02 rs_server.c).
+        (0x29, _, 0x57) => false,
+        _ => true,
+    }
+}
+
+fn note_failed_kernel_status(escape: u32, id: u32, status: u32) {
+    if !kernel_status_is_failure(escape, id, status) {
+        return;
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        // SAFETY: C reporter; arguments are plain status words copied from the kernel op block.
+        nv_rs_rmapi_note_kernel_status(escape, id, status);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (escape, id, status);
+}
+
+/// Reports a failed kernel-client RM op (nvkms, nvidia_rs_modeset) once per kind: their callers
+/// often take a fallback without saying so, which can hide an op that always fails.
+pub(crate) unsafe fn note_kernel_op_status(ops_cmd: *mut core::ffi::c_void) {
+    unsafe {
+        // NVOS61 stays out of generic RM execution (`kernel_op_block` / `execute_kernel_rmapi_op`).
+        // SAFETY: caller checked `ops_cmd` is non-null; the first word is the NVOS opcode.
+        if *(ops_cmd as *const u32) == NVOS61_OP {
+            // SAFETY: `modeset_op` wrote the NVOS61 block at +8 before this reporter runs.
+            let top = slice::from_raw_parts((ops_cmd as *const u8).add(8), NVOS61_LEN);
+            note_failed_kernel_status(NVOS61_OP, 0, nv_rs_core::le::idx::u32(top, NVOS61_STATUS));
+            return;
+        }
+        let Some((escape, top_len, _, top_ptr)) = kernel_op_block(ops_cmd) else {
+            return;
+        };
+        let top = slice::from_raw_parts(top_ptr, top_len);
+        let Some(off) = nv_rs_core::rmapi::node::status_offset(escape, top_len) else {
+            return;
+        };
+        let status = nv_rs_core::le::idx::u32(top, off);
+        // The class of an RM_ALLOC, the command of an RM_CONTROL.
+        let id = match escape {
+            0x2b => nv_rs_core::le::idx::u32(top, 12),
+            0x2a => nv_rs_core::le::idx::u32(top, 8),
+            _ => 0,
+        };
+        note_failed_kernel_status(escape, id, status);
+    }
+}
+
 /// Executes a kernel-mode `rm_kernel_rmapi_op` command from `nvidia_rs_modeset.ko`
 /// against the live `ControlNode` and GSP-RM (caller holds `nv_rs_rmapi_lock`).
 ///
@@ -10713,37 +10850,11 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             return;
         }
         let node = RMAPI_NODE_PTR;
-        if node.is_null() {
+        if !valid(node) {
             return;
         }
-        if !is_aligned(node) {
+        let Some((escape, top_len, control_node, top_ptr)) = kernel_op_block(ops_cmd) else {
             return;
-        }
-        let op = *(ops_cmd as *const u32);
-        let (escape, top_len, control_node, is_ptr) = match op {
-            0x00 => (0x29u32, 0x10usize, true, false), // NVOS00 -> NV_ESC_RM_FREE
-            0x02 => (0x27u32, 0x38usize, false, false), // NVOS02 -> NV_ESC_RM_ALLOC_MEMORY
-            0x15 => (0x2bu32, 0x30usize, true, false), // NVOS64 -> NV_ESC_RM_ALLOC
-            0x20 => (0x4au32, 0xb8usize, true, true),  // NVOS32* -> NV_ESC_RM_VID_HEAP_CONTROL
-            0x21 => (0x4eu32, 0x38usize, true, false), // NVOS33 -> NV_ESC_RM_MAP_MEMORY
-            0x22 => (0x4fu32, 0x20usize, true, false), // NVOS34 -> NV_ESC_RM_UNMAP_MEMORY
-            0x27 => (0x54u32, 0x38usize, true, false), // NVOS39 -> NV_ESC_RM_ALLOC_CONTEXT_DMA2
-            0x2e => (0x57u32, 0x40usize, true, false), // NVOS46 -> NV_ESC_RM_MAP_MEMORY_DMA
-            0x2f => (0x58u32, 0x30usize, true, false), // NVOS47 -> NV_ESC_RM_UNMAP_MEMORY_DMA
-            0x31 => (0x59u32, 0x10usize, true, false), // NVOS49 -> NV_ESC_RM_BIND_CONTEXT_DMA
-            0x36 => (0x2au32, 0x20usize, true, false), // NVOS54 -> NV_ESC_RM_CONTROL
-            0x37 => (0x34u32, 0x1cusize, true, false), // NVOS55 -> NV_ESC_RM_DUP_OBJECT
-            0x3e => (0x35u32, 0x18usize, true, false), // NVOS57 -> NV_ESC_RM_SHARE
-            _ => return,
-        };
-        let top_ptr = if is_ptr {
-            let p = *((ops_cmd as *const u8).add(8) as *const u64) as *mut u8;
-            if p.is_null() {
-                return;
-            }
-            p
-        } else {
-            (ops_cmd as *mut u8).add(8)
         };
         let top = slice::from_raw_parts_mut(top_ptr, top_len);
         const MODESET_OWNER: u64 = nv_rs_core::rmapi::server::KERNEL_MODESET_OWNER;
@@ -10773,10 +10884,13 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     gpu_access: 0,
                     pinned: false,
                 };
+                // The destination is modeset's own client (`hClient` +0), never the requester's: a CLIENT
+                // policy naming it speaks for modeset, not for the process on whose behalf modeset duplicates,
+                // so no destination client is passed and only the requester's own rights count.
                 if src_is_modeset
                     || !(&*node)
                         .server
-                        .may_dup_from(&user_caller, h_client_src, h_object_src)
+                        .may_dup_from(&user_caller, 0, h_client_src, h_object_src)
                 {
                     nv_rs_core::le::idx::put_u32(
                         top,
@@ -13719,6 +13833,7 @@ mod dmabuf_hybrid_bar1_tests {
                         kernel_mapped: false,
                         shared: false,
                         pte_kind: kind as u8,
+                        spilled: false,
                     }
                 };
                 unsafe { &mut *node.node }
@@ -14066,6 +14181,24 @@ mod live_pdi_tests {
         gm200.gp100_pdi = Some(0x1111_2222_3333);
         refresh_live_pdi_from_fuses(&mut gm200, &|_| Some(0x1234_5678));
         assert_eq!(gm200.gp100_pdi, None);
+    }
+}
+
+#[cfg(test)]
+mod kernel_status_tests {
+    use super::kernel_status_is_failure;
+
+    #[test]
+    fn only_expected_answers_are_not_failures() {
+        assert!(!kernel_status_is_failure(0x29, 0, 0));
+        assert!(!kernel_status_is_failure(0x29, 0, 0x57));
+        assert!(!kernel_status_is_failure(0x2a, 0x00da_0003, 0x7b));
+        // A refused free, and the same statuses from any other op, stay failures.
+        assert!(kernel_status_is_failure(0x29, 0, 0x40));
+        assert!(kernel_status_is_failure(0x29, 0, 0x7b));
+        assert!(kernel_status_is_failure(0x2b, 0xc570, 0x57));
+        assert!(kernel_status_is_failure(0x2a, 0x00da_0003, 0x57));
+        assert!(kernel_status_is_failure(0x2a, 0x00da_0004, 0x7b));
     }
 }
 

@@ -3099,7 +3099,16 @@ impl<A: RmAlloc> Table<A> {
                 [sync, asynchronous]
             };
             let thread = usize::from(flags >> CHANNEL_FLAG_THREAD_SHIFT & 3 != SHARE_SYNC);
-            (thread as u32, space, legacy_shares[thread])
+            // `clientGetResourceRefByType(hLegacykCtxShare{Sync,Async})` (kernel_channel.c:704-711): the group stays in
+            // legacy mode after the client freed one of its shares on its own, so the retry finds the handle gone and
+            // the channel fails with the lookup's status. Stock keeps the stale handle and would take a share that
+            // reused it; here a freed share's handle is cleared (`internal_free_internal`), which only refuses more.
+            let share = legacy_shares[thread];
+            if share == 0 || self.share(request.client, share).is_none() {
+                cleanup_rm_group(self, engine);
+                return status::OBJECT_NOT_FOUND;
+            }
+            (thread as u32, space, share)
         };
         let legacy = self
             .group(request.client, group_handle)
@@ -3435,7 +3444,12 @@ impl<A: RmAlloc> Table<A> {
             channel.on_runlist = true;
             channel.enable_staged = true;
         }
-        self.submit_runlist(engine, channel.gpu, channel.runlist)
+        let result = self.submit_runlist(engine, channel.gpu, channel.runlist);
+        if result != status::OK {
+            return result;
+        }
+        // A schedule fixes the runlist. An emptied group has none assigned.
+        self.set_runlist(client, handle, channel.runlist)
     }
 
     /// The memory image of a new channel, in the order of `_nv019368rm` (each step
@@ -4347,9 +4361,6 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
-        if group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
-            return status::BUSY_RETRY;
-        }
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
         for channel in self.members(client, handle) {
@@ -4377,6 +4388,9 @@ impl<A: RmAlloc> Table<A> {
                 None => return status::INVALID_STATE,
             },
         };
+        if runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
+            return status::BUSY_RETRY;
+        }
         if let Some(group) = self.group_mut(client, handle) {
             group.runlist = runlist;
         }
@@ -7913,6 +7927,7 @@ mod unit_tests {
                     kernel_mapped: false,
                     shared: false,
                     pte_kind: 0,
+                    spilled: false,
                 },
             })
             .unwrap();
