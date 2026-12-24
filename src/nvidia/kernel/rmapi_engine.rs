@@ -15345,7 +15345,12 @@ impl LiveEngine {
 
     #[inline(never)]
     fn drain_pending_promote_rollbacks(&mut self) {
-        if !self.active || self.pci.is_null() {
+        if !self.active || self.pci.is_null() || self.pending_promote_rollbacks.is_empty() {
+            return;
+        }
+        // Confirm GR0 is paused and preempted before replaying any pending WFI/RAMFC
+        // rollback so an active channel cannot observe torn instance-block writes.
+        if self.disable_and_preempt_gr0_raw().is_err() {
             return;
         }
         let mut i = 0usize;
@@ -15357,6 +15362,11 @@ impl LiveEngine {
                 let _ = self.pending_promote_rollbacks.pop();
             } else {
                 i += 1;
+            }
+        }
+        if self.pending_promote_rollbacks.is_empty() && self.pending_zcull_rollback.is_none() {
+            if let Some(was_disabled) = self.pending_gr0_sched_restore {
+                let _ = self.write_gr0_sched_bit_direct(was_disabled);
             }
         }
     }
