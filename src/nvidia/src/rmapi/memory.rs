@@ -8363,8 +8363,14 @@ mod tests {
             let pte_arch = PteArch::from_arch(arch_id, false);
             assert!(!pte_arch.supports_huge_2m(), "arch {arch_id:#x}");
             let mut p = base_params;
-            let (page, align) =
-                resources_for_arch(&mut p, Space::Framebuffer, pte_arch, false).unwrap();
+            let (page, align) = resources_for_arch(
+                &mut p,
+                Space::Framebuffer,
+                pte_arch,
+                PageGeometry::V2_DEFAULT,
+                false,
+            )
+            .unwrap();
             assert_eq!(page, PAGE_64K, "arch {arch_id:#x}");
             assert_eq!(align, 0x2_0000, "arch {arch_id:#x}");
             assert_eq!(p.size, 0x0528_0000, "arch {arch_id:#x}");
@@ -8376,7 +8382,13 @@ mod tests {
                 ..base_params
             };
             assert_eq!(
-                resources_for_arch(&mut huge, Space::Framebuffer, pte_arch, false),
+                resources_for_arch(
+                    &mut huge,
+                    Space::Framebuffer,
+                    pte_arch,
+                    PageGeometry::V2_DEFAULT,
+                    false,
+                ),
                 Err(status::INVALID_STATE),
                 "arch {arch_id:#x}"
             );
@@ -8386,8 +8398,14 @@ mod tests {
             let pte_arch = PteArch::from_arch(arch_id, is_gv100);
             assert!(pte_arch.supports_huge_2m(), "arch {arch_id:#x}");
             let mut p = base_params;
-            let (page, align) =
-                resources_for_arch(&mut p, Space::Framebuffer, pte_arch, false).unwrap();
+            let (page, align) = resources_for_arch(
+                &mut p,
+                Space::Framebuffer,
+                pte_arch,
+                PageGeometry::V2_DEFAULT,
+                false,
+            )
+            .unwrap();
             assert_eq!(page, PAGE_2M, "arch {arch_id:#x}");
             assert_eq!(align, PAGE_2M, "arch {arch_id:#x}");
             assert_eq!(p.size, 0x0540_0000, "arch {arch_id:#x}");
