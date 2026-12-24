@@ -4916,7 +4916,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // passing 0 to `activate_legacy` when FECS returns no plausible size so bit 0 of
         // `gr_ctx_measured_mask` is not marked for the `0x18_0000` fallback.
         let mut fecs_measured = false;
-        let discovered = pre_gsp_boot::discover_fecs_ctx_size(|ops| {
+        let discovered = pre_gsp_boot::discover_fecs_ctx_size(|ops| -> Result<u32, i32> {
             let mut sz = exec_legacy_mmio_ops(&mut guard, ops)?;
             if sz == 0 {
                 for _ in 0..1000u32 {
