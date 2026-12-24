@@ -265,6 +265,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
                 if let Err(err) = PcieBifState::rollback_endpoint_target(
                     io,
                     orig_lcs2,
+                    before,
                     retrain_triggered,
                     true,
                     &mut delay_us,
@@ -505,6 +506,21 @@ fn poll_xp_link_config_idle<R: RegisterIo>(
     Err(NvStatus(0x65))
 }
 
+fn latch_xp_link_config_0<R: RegisterIo>(
+    io: &mut R,
+    value: u32,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), NvStatus> {
+    for _ in 0..20 {
+        io.write32(NV_XP_PL_LINK_CONFIG_0, value)?;
+        if io.read32(NV_XP_PL_LINK_CONFIG_0)? == value {
+            return Ok(());
+        }
+        delay_us(50);
+    }
+    Err(NvStatus(0x65))
+}
+
 struct XpLinkChangeError {
     error: LegacyBifError,
     promoted: bool,
@@ -512,6 +528,7 @@ struct XpLinkChangeError {
 
 fn trigger_pascal_xp_link_change<R: RegisterIo>(
     io: &mut R,
+    before: PcieSpeed,
     target: PcieSpeed,
     upstream_tls: &mut UpstreamTlsState,
     set_upstream_tls: &mut impl FnMut(u32) -> i32,
@@ -522,13 +539,14 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
         error: LegacyBifError::primary(status),
         promoted: false,
     };
-    // Snapshot all control baselines before modifying ASPM, `0x88150` (`_nv017318rm`), or
-    // `0x8b8c0` so any read error exits cleanly without leaving temporary overrides behind.
-    let lcs = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS).map_err(fail_primary)?;
+    // Snapshot all control baselines after ensuring any in-flight link training has settled
+    // before modifying ASPM, `0x88150` (`_nv017318rm`), or `0x8b8c0` so any read/timeout error
+    // exits cleanly without leaving temporary overrides behind, while preserving the caller's
+    // settled `before` speed as the recovery baseline.
+    let lcs = poll_link_training_clear(io, delay_us, 250).map_err(fail_primary)?;
     let orig_8b8c0 = read_valid_bar0(io, NV_XP_DL_MGR_0).map_err(fail_primary)?;
     let orig_88150 = read_valid_bar0(io, NV_XVE_PRIV_XV_0).map_err(fail_primary)?;
 
-    let before = PcieSpeed::from_raw(((lcs >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
     let lanes = ((lcs >> 20) & 0x3f) as u8;
     let orig_aspm = lcs & LINK_CTRL_ASPM_MASK;
     let mut wrote_aspm = false;
@@ -559,18 +577,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
             | pascal_link_rate_bits(target)
             | pascal_lane_width_bits(lanes);
         programmed_cfg0_width = Some(orig_cfg0_width);
-        let mut latched = false;
-        for _ in 0..20 {
-            io.write32(NV_XP_PL_LINK_CONFIG_0, cfg0_target)?;
-            if io.read32(NV_XP_PL_LINK_CONFIG_0)? == cfg0_target {
-                latched = true;
-                break;
-            }
-            delay_us(50);
-        }
-        if !latched {
-            return Err(NvStatus(0x65));
-        }
+        latch_xp_link_config_0(io, cfg0_target, delay_us)?;
 
         let trigger = (cfg0_target & !0xf) | 0x1;
         for _ in 0..11 {
@@ -609,18 +616,7 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                             let cfg0_recover = (cfg0_base & !0x007c_0000)
                                 | pascal_link_rate_bits(before)
                                 | orig_width_bits;
-                            let mut latched = false;
-                            for _ in 0..20 {
-                                io.write32(NV_XP_PL_LINK_CONFIG_0, cfg0_recover)?;
-                                if io.read32(NV_XP_PL_LINK_CONFIG_0)? == cfg0_recover {
-                                    latched = true;
-                                    break;
-                                }
-                                delay_us(50);
-                            }
-                            if !latched {
-                                return Err(NvStatus(0x65));
-                            }
+                            latch_xp_link_config_0(io, cfg0_recover, delay_us)?;
                             let trigger = (cfg0_recover & !0xf) | 0x1;
                             io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
                             poll_xp_link_config_idle(io, delay_us)?;
@@ -830,6 +826,7 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
 
     match trigger_pascal_xp_link_change(
         io,
+        before,
         target,
         &mut upstream_tls,
         &mut set_upstream_tls,
@@ -936,10 +933,11 @@ impl PcieBifState {
     /// Restores the endpoint's saved `NV_XVE_LINK_CONTROL_STATUS_2` target and, if a retrain had
     /// already been kicked off, waits for any in-flight training to clear before issuing a
     /// recovery retrain strobe (and when `wait_for_settle` is true, verifies the link settles
-    /// back to `<= orig_lcs2` speed).
+    /// back to `<= orig_negotiated` speed).
     fn rollback_endpoint_target(
         io: &mut impl RegisterIo,
         orig_lcs2: u32,
+        orig_negotiated: PcieSpeed,
         retrain_triggered: bool,
         wait_for_settle: bool,
         delay_us: &mut impl FnMut(u32),
@@ -961,12 +959,10 @@ impl PcieBifState {
             io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
             if wait_for_settle {
                 let settled = Self::wait_for_link_training_clear(io, delay_us)?;
-                if let Some(orig_speed) = PcieSpeed::from_raw((orig_lcs2 & 0xf) as u8) {
-                    let after =
-                        PcieSpeed::from_raw(((settled >> 16) & 0xf) as u8).ok_or(NvStatus(0x56))?;
-                    if after > orig_speed {
-                        return Err(NvStatus(0x65));
-                    }
+                let after =
+                    PcieSpeed::from_raw(((settled >> 16) & 0xf) as u8).ok_or(NvStatus(0x56))?;
+                if after > orig_negotiated {
+                    return Err(NvStatus(0x65));
                 }
             }
         }
@@ -1021,6 +1017,7 @@ impl PcieBifState {
                     let _ = Self::rollback_endpoint_target(
                         io,
                         orig_lcs2,
+                        before,
                         retrain_triggered,
                         false,
                         &mut delay_us,
@@ -3537,5 +3534,194 @@ mod tests {
         );
         assert_eq!(restore_attempts, 2);
         assert_eq!(bridge_tls3, 1);
+    }
+
+    #[test]
+    fn automatic_legacy_bif_preserves_settled_before_when_training_restarts_before_xp_trigger() {
+        struct RestartingTrainingMock {
+            regs: [u32; 12],
+            lcs_reads: usize,
+            xp_triggers: usize,
+            saw_gen1_recovery: bool,
+        }
+        impl RestartingTrainingMock {
+            fn new() -> Self {
+                Self {
+                    regs: [
+                        (16 << 20) | (1 << 16), // 0: LCS (Gen1 x16)
+                        0x0000_0001,            // 1: LCS2 (Gen1)
+                        0x0000_0000,            // 2: 0x8841c
+                        0x0000_0020,            // 3: 0x8807c
+                        0x0000_0000,            // 4: 0x88080
+                        0x0000_0000,            // 5: 0x88150
+                        0x0000_0000,            // 6: 0x88484
+                        0x0000_0000,            // 7: 0x88708
+                        0x0000_0000,            // 8: 0x8b8c0
+                        0x0008_0000,            // 9: CFG0 (Gen1 idle)
+                        0x0000_0000,            // 10: CYA_0
+                        0x0000_0000,            // 11: CYA_1
+                    ],
+                    lcs_reads: 0,
+                    xp_triggers: 0,
+                    saw_gen1_recovery: false,
+                }
+            }
+        }
+        impl RegisterIo for RestartingTrainingMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_PRIV_XV_BLKCG2_PCIE => (1 << 12) | 1,
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        // Read 1 is initial `poll_settled_link_speed` (Gen1).
+                        // Read 2 is inside `trigger_pascal_xp_link_change`: simulate link
+                        // training transiently active with a spurious Gen2 speed, then clear
+                        // back to Gen1 on Read 3.
+                        if self.lcs_reads == 2 {
+                            (16 << 20) | (2 << 16) | LINK_STATUS_TRAINING_BIT
+                        } else {
+                            self.regs[0]
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.regs[1],
+                    NV_XVE_PRIV_MISC_1 => self.regs[2],
+                    NV_XVE_DEVICE_CAPABILITY => self.regs[3],
+                    NV_XVE_DEVICE_CONTROL_STATUS => self.regs[4],
+                    NV_XVE_PRIV_XV_0 => self.regs[5],
+                    NV_XVE_PRIV_MISC_2 => self.regs[6],
+                    NV_XVE_PRIV_XV_708 => self.regs[7],
+                    NV_XP_DL_MGR_0 => self.regs[8],
+                    NV_XP_PL_LINK_CONFIG_0 => self.regs[9],
+                    NV_XP_PL_CYA_0 => self.regs[10],
+                    NV_XP_PL_CYA_1 => self.regs[11],
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.regs[0] =
+                            (self.regs[0] & !LINK_CTRL_ASPM_MASK) | (value & LINK_CTRL_ASPM_MASK);
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.regs[1] = value,
+                    NV_XVE_PRIV_MISC_1 => self.regs[2] = value,
+                    NV_XVE_DEVICE_CONTROL_STATUS => self.regs[4] = value,
+                    NV_XVE_PRIV_XV_0 => self.regs[5] = value,
+                    NV_XVE_PRIV_MISC_2 => self.regs[6] = value,
+                    NV_XVE_PRIV_XV_708 => self.regs[7] = value,
+                    NV_XP_DL_MGR_0 => self.regs[8] = value,
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if (value & 0xf) == 1 {
+                            self.xp_triggers += 1;
+                            self.regs[9] = value & !0x1f;
+                            if self.xp_triggers <= 11 {
+                                // Partial promotion to Gen2 during Gen3 attempts.
+                                self.regs[0] = (16 << 20) | (2 << 16);
+                            } else {
+                                // Recovery attempt must target original Gen1 (rate bits 0x8_0000).
+                                if (value & 0x000c_0000) == pascal_link_rate_bits(PcieSpeed::Gen1) {
+                                    self.saw_gen1_recovery = true;
+                                    self.regs[0] = (16 << 20) | (1 << 16);
+                                }
+                            }
+                        } else {
+                            self.regs[9] = value;
+                        }
+                    }
+                    NV_XP_PL_CYA_0 => self.regs[10] = value,
+                    NV_XP_PL_CYA_1 => self.regs[11] = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = RestartingTrainingMock::new();
+        let mut bridge_tls = 1u32;
+        let res = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut mock,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(LegacyBifError {
+                status: NvStatus(0xffff),
+                cleanup_status: None,
+            })
+        );
+        assert!(mock.saw_gen1_recovery);
+        assert_eq!(bridge_tls, 1);
+        assert_eq!((mock.regs[0] >> 16) & 0xf, 1);
+    }
+
+    #[test]
+    fn override_rollback_checks_original_negotiated_speed_not_lcs2_target() {
+        struct HighTargetGen1Mock {
+            lcs: u32,
+            lcs2: u32,
+            retrains: usize,
+        }
+        impl RegisterIo for HighTargetGen1Mock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if (value & LINK_CTRL_RETRAIN_BIT) != 0 {
+                            self.retrains += 1;
+                            // First retrain partially promotes Gen1 -> Gen2; rollback retrain
+                            // stays stuck at Gen2 even though `orig_lcs2` targeted Gen3.
+                            self.lcs = (16 << 20) | (2 << 16);
+                        } else {
+                            self.lcs = value;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = HighTargetGen1Mock {
+            lcs: (16 << 20) | (1 << 16), // negotiated Gen1
+            lcs2: 0xa3,                  // endpoint LCS2 already targeted Gen3
+            retrains: 0,
+        };
+        let mut bridge_tls = 1u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut mock,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(LegacyBifError {
+                status: NvStatus(0x65),
+                cleanup_status: Some(NvStatus(0x65)),
+            })
+        );
+        assert_eq!(mock.retrains, 2);
+        assert_eq!(mock.lcs2, 0xa3);
+        assert_eq!(bridge_tls, 1);
     }
 }

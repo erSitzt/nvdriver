@@ -1968,6 +1968,33 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
 /// succeeded, `Ok(None)` if no override applied, or `Err(LegacyBifError)` preserving primary
 /// and rollback/cleanup statuses.
 #[inline(never)]
+fn apply_opt_in_pcie_gen_override_with_req_gen<R: nv_rs_core::gpu::registers::RegisterIo>(
+    pci: *mut core::ffi::c_void,
+    req_gen: u32,
+    io: &mut R,
+    device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    delay_us: impl FnMut(u32),
+) -> Result<
+    Option<(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    )>,
+    nv_rs_core::gpu::pcie_bif::LegacyBifError,
+> {
+    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
+    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
+        req_gen,
+        device_max,
+        upstream_raw,
+        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
+        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        io,
+        delay_us,
+    )
+}
+
+#[inline(never)]
 pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
     io: &mut R,
@@ -1981,15 +2008,11 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
     )>,
     nv_rs_core::gpu::pcie_bif::LegacyBifError,
 > {
-    let req_gen = effective_force_pcie_gen(pci);
-    let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
-    nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
-        req_gen,
-        device_max,
-        upstream_raw,
-        || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
-        |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+    apply_opt_in_pcie_gen_override_with_req_gen(
+        pci,
+        effective_force_pcie_gen(pci),
         io,
+        device_max,
         delay_us,
     )
 }
@@ -2085,10 +2108,12 @@ fn run_first_open_stages(
     #[cfg(not(nv_rs_edu_guest))]
     if level >= 1 {
         let pci = lease.pci_token();
-        if effective_force_pcie_gen(pci) >= 2 {
+        let req_gen = effective_force_pcie_gen(pci);
+        if req_gen >= 2 {
             let mut guard = unsafe { lease.lock_register_io() }?;
-            let _ = apply_opt_in_pcie_gen_override(
+            let _ = apply_opt_in_pcie_gen_override_with_req_gen(
                 pci,
+                req_gen,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
                 |us| unsafe { nv_rs_os_busy_us(us) },
@@ -2961,9 +2986,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             });
             record_legacy_pcie_gen_outcome(pci, outcome);
         }
-        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::OptInOverride(_) => {
-            let outcome = apply_opt_in_pcie_gen_override(
+        nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::OptInOverride(req_gen) => {
+            let outcome = apply_opt_in_pcie_gen_override_with_req_gen(
                 pci,
+                req_gen,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
                 // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
