@@ -207,9 +207,9 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     if set_upstream_tls(effective as u32) != 0 {
         return None;
     }
-    match bif.force_link_speed_with_retrain(io, requested, upstream_max, delay_us) {
-        Ok((before, after)) if after >= effective => Some((before, effective, after)),
-        _ => {
+    match bif.force_link_speed_exact_with_retrain(io, requested, upstream_max, delay_us) {
+        Ok((before, after)) => Some((before, effective, after)),
+        Err(_) => {
             if (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32 {
                 let _ = set_upstream_tls(prev_upstream);
             }
@@ -826,11 +826,12 @@ impl PcieBifState {
         poll_link_training_clear(io, delay_us, 500).map(|_| ())
     }
 
-    fn retrain_to_effective_speed(
+    fn retrain_to_effective_speed_with_policy(
         &self,
         io: &mut impl RegisterIo,
         before: PcieSpeed,
         effective: PcieSpeed,
+        rollback_on_shortfall: bool,
         mut delay_us: impl FnMut(u32),
     ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
         let orig_lcs2 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS_2)?;
@@ -845,6 +846,9 @@ impl PcieBifState {
             retrain_triggered = true;
             Self::wait_for_link_training_clear(io, &mut delay_us)?;
             let after = self.read_link_status(io)?.speed;
+            if rollback_on_shortfall && after < effective {
+                return Err(NvStatus(0x65));
+            }
             Ok((before, after))
         })();
         if result.is_err() {
@@ -859,6 +863,31 @@ impl PcieBifState {
             }
         }
         result
+    }
+
+    fn retrain_to_effective_speed(
+        &self,
+        io: &mut impl RegisterIo,
+        before: PcieSpeed,
+        effective: PcieSpeed,
+        delay_us: impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+        self.retrain_to_effective_speed_with_policy(io, before, effective, false, delay_us)
+    }
+
+    fn force_link_speed_exact_with_retrain(
+        &self,
+        io: &mut impl RegisterIo,
+        requested: PcieSpeed,
+        upstream_max: PcieSpeed,
+        delay_us: impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
+        let before = self.read_link_status(io)?.speed;
+        let effective = requested.min(self.max_speed).min(upstream_max);
+        if before >= effective {
+            return Ok((before, before));
+        }
+        self.retrain_to_effective_speed_with_policy(io, before, effective, true, delay_us)
     }
 
     /// Forces a target PCIe generation (`#168`: mining card Gen1->Gen2 / legacy host Gen3),
@@ -2644,5 +2673,6 @@ mod tests {
             None
         );
         assert_eq!(&tls_history[..tls_count], &[3, 1]);
+        assert_eq!(shortfall_regs.lcs2 & 0xf, 1);
     }
 }
