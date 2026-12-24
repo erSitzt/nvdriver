@@ -1873,7 +1873,7 @@ impl SysmemPageTree {
                 val,
             )
         };
-        if !page.cpu.is_null() && Self::table_batch_range_valid(offset, 1) {
+        if !page.cpu.is_null() && Self::table_batch_range_valid(page.bytes, offset, 1) {
             page.set_nonzero_bit((offset >> 3) as usize, val != 0);
         }
         true
@@ -4144,11 +4144,11 @@ where
                     }
                 }
             }
-            if !tree.write_pte_4k_batch_converted(va, &dma_buf[..n]) {
+            if let Err(landed) = tree.write_pte_4k_batch_converted(va, &dma_buf[..n]) {
                 return Err(ExternalHostMapFailure {
                     status: status::NO_MEMORY,
                     stage: c"host-pte",
-                    mapped_bytes: cur,
+                    mapped_bytes: cur + (landed as u64) * PAGE_4K,
                 });
             }
             cur += (n as u64) * PAGE_4K;
@@ -20181,7 +20181,7 @@ mod tests {
                 true,
                 mmu_v1::PTE_KIND_GENERIC_16BX2,
             );
-            assert_eq!(written, 130);
+            assert_eq!(written, Ok(130));
             for i in 0..130u64 {
                 let expected = mmu_v1::make_pte_kind(
                     mmu_v1::Aperture::Video,
