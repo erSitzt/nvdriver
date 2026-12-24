@@ -67,6 +67,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
     fn nv_rs_os_schedule_tick();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_sleep_us(microseconds: u32);
     fn nv_rs_live_pci_irq() -> bool;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
@@ -1711,8 +1713,9 @@ pub struct LiveEngine {
     /// `true` once CE topology reprogramming touches hardware until reset release and
     /// scheduling restoration are both confirmed; blocks publishing `CeState::Loaded`.
     pub ce_topo_hw_dirty: bool,
-    /// Maxwell: the group whose last default wait ran out ([`MAXWELL_PREEMPT_RETRY_US`]).
-    preempt_overdue: Option<u32>,
+    /// Maxwell: the groups whose last default wait ran out ([`MAXWELL_PREEMPT_RETRY_US`]). One leaves the list when it
+    /// is seen gone or its id is released ([`Engine::method_buffers_free`]).
+    preempt_overdue: KernelVec<u32>,
     /// Bitmask of client/UVM/GR runlists preempted for a CE topology switch whose post-switch
     /// resubmission has not yet been confirmed.
     pub ce_topo_resubmit_mask: u32,
@@ -1970,7 +1973,7 @@ impl LiveEngine {
             ce_pce2lce_key: u64::MAX,
             ce_topo_switch_pending: false,
             ce_topo_hw_dirty: false,
-            preempt_overdue: None,
+            preempt_overdue: KernelVec::new(),
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
             ce_topo_async_sched_restore_mask: 0,
@@ -6217,17 +6220,26 @@ impl LiveEngine {
     /// `timeout_us`, by default [`MAXWELL_PREEMPT_LIMIT_US`]; INVALID_STATE when the register
     /// cannot be read.
     fn maxwell_wait_preempt(&mut self, group: u32, timeout_us: Option<u32>) -> NvStatus {
-        let overdue = self.preempt_overdue == Some(group);
+        let overdue = self.preempt_overdue.iter().any(|&g| g == group);
         let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
         let st = wait_while(timeout_us.unwrap_or(default), || {
             self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
         });
         if st == status::OK && overdue {
-            self.preempt_overdue = None;
-        } else if st == status::TIMEOUT && timeout_us.is_none() {
-            self.preempt_overdue = Some(group);
+            self.forget_overdue_preempt(group);
+        } else if st == status::TIMEOUT && timeout_us.is_none() && !overdue {
+            // Without memory for the entry the next wait is a long one again.
+            let _ = self.preempt_overdue.push(group);
         }
         st
+    }
+
+    fn forget_overdue_preempt(&mut self, group: u32) {
+        let groups = self.preempt_overdue.as_mut_slice();
+        if let Some(i) = groups.iter().position(|&g| g == group) {
+            groups[i] = groups[groups.len() - 1];
+            let _ = self.preempt_overdue.pop();
+        }
     }
 
     /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads,
@@ -8797,6 +8809,7 @@ impl LiveEngine {
         self.method_buf_bytes = 0x1000;
         self.method_bufs.clear_and_free();
         self.raw_method_bufs.clear_and_free();
+        self.preempt_overdue.clear_and_free();
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
@@ -9710,6 +9723,10 @@ fn wait_while(budget_us: u32, mut busy: impl FnMut() -> Option<bool>) -> NvStatu
             if waited < 1_000 {
                 nv_rs_os_busy_us(1);
             } else {
+                // Not the tick: it is interruptible, so with a signal pending it would not sleep.
+                #[cfg(not(nv_rs_edu_guest))]
+                nv_rs_os_sleep_us(1_000);
+                #[cfg(nv_rs_edu_guest)]
                 nv_rs_os_schedule_tick();
             }
         }
@@ -10449,6 +10466,8 @@ impl Engine for LiveEngine {
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
+        // The id can go to a new group.
+        self.forget_overdue_preempt(group & 0xfff);
         for slot in self.tsg_gr_ctxs.iter_mut() {
             if slot.active && slot.group_id == group {
                 slot.active = false;
@@ -16337,13 +16356,27 @@ mod tests {
             assert_eq!(wait(6).0, status::OK);
             ends_in(1_000);
             assert_eq!(wait(6).0, status::OK);
+
+            // Two hung groups use the limit once each, and an id that is released starts again.
+            ends_in(100_000);
+            for (group, long) in [(6, true), (7, true), (6, false), (7, false)] {
+                assert_eq!(wait(group).1 >= 4_000_000, long, "{group}");
+            }
+            pool.engines[0].method_buffers_free(TSG_GPU, 6);
+            for (group, long) in [(7, false), (6, true)] {
+                let us = waited_us(|| pool.preempt_group(TSG_GPU, group, true, None)).1;
+                assert_eq!(us >= 4_000_000, long, "{group}");
+            }
+            for group in [6, 7] {
+                pool.engines[0].method_buffers_free(TSG_GPU, group);
+            }
         }
         // 0xa06c0105 with its own limit neither uses nor changes the shortened one.
         ends_in(100_000);
         let (st, us) = waited_us(|| pool.preempt_group(TSG_GPU, 6, true, Some(100)));
         assert_eq!(st, status::TIMEOUT);
         assert!(us < 50_000, "{us}");
-        assert_eq!(pool.engines[0].preempt_overdue, None);
+        assert_eq!(pool.engines[0].preempt_overdue.len(), 0);
         pool.clear_and_free();
     }
 
