@@ -199,10 +199,7 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
         return Ok(None);
     }
     let bif = PcieBifState::new(device_max);
-    let before = bif
-        .read_link_status(io)
-        .map_err(LegacyBifError::primary)?
-        .speed;
+    let before = poll_settled_link_speed(io, &mut delay_us).map_err(LegacyBifError::primary)?;
     if before >= effective {
         return Ok(Some((before, effective, before)));
     }
@@ -1318,8 +1315,33 @@ mod tests {
 
         // Timed-out retrain must roll back both GPU lcs2 and upstream bridge TLS to Gen1,
         // and report recovery retrain timeout in `cleanup_status`.
-        let mut stuck = MockBifRegs {
-            lcs: LINK_STATUS_TRAINING_BIT | (1 << 16),
+        struct StuckAfterRetrainRegs {
+            lcs: u32,
+            lcs2: u32,
+        }
+        impl RegisterIo for StuckAfterRetrainRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if (value & LINK_CTRL_RETRAIN_BIT) != 0 {
+                            self.lcs |= LINK_STATUS_TRAINING_BIT;
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let mut stuck = StuckAfterRetrainRegs {
+            lcs: 1 << 16,
             lcs2: 1,
         };
         let mut bridge_tls = 1u32;
@@ -2845,5 +2867,69 @@ mod tests {
         assert_eq!(br_fail_regs.lcs2 & 0xf, 1);
         assert_eq!(br_fail_regs.retrains, 2);
         assert_eq!(br_fail_regs.recovery_training_polls, 0);
+    }
+
+    #[test]
+    fn override_waits_for_settled_link_speed_before_early_return() {
+        struct SettlingRegs {
+            training_polls: u32,
+            settled_speed: u32,
+            polls: u32,
+        }
+        impl RegisterIo for SettlingRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS {
+                    self.polls += 1;
+                    if self.training_polls > 0 {
+                        self.training_polls -= 1;
+                        return Ok((16 << 20) | (3 << 16) | LINK_STATUS_TRAINING_BIT);
+                    }
+                    return Ok((16 << 20) | (self.settled_speed << 16));
+                }
+                Ok(0)
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+                Ok(())
+            }
+        }
+
+        // Link starts in training at Gen3, settles at Gen3 -> early return after waiting.
+        let mut settled_gen3 = SettlingRegs {
+            training_polls: 2,
+            settled_speed: 3,
+            polls: 0,
+        };
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                3,
+                PcieSpeed::Gen3,
+                4,
+                || 3,
+                |_| 0,
+                &mut settled_gen3,
+                |_| {},
+            ),
+            Ok(Some((PcieSpeed::Gen3, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert_eq!(settled_gen3.polls, 3);
+
+        // Training never clears -> fails with timeout (0x65) instead of returning early success.
+        let mut stuck_training = SettlingRegs {
+            training_polls: u32::MAX,
+            settled_speed: 3,
+            polls: 0,
+        };
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                3,
+                PcieSpeed::Gen3,
+                4,
+                || 3,
+                |_| 0,
+                &mut stuck_training,
+                |_| {},
+            ),
+            Err(LegacyBifError::primary(NvStatus(0x65)))
+        );
     }
 }
