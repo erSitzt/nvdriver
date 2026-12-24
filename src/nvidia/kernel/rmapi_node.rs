@@ -6545,7 +6545,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             total_vram,
             legacy_bar1_size,
         );
-        if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200 {
+        if matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm200
+        ) {
             if !crate::evo_display::has_bar1_slot(gpu_id) {
                 let _ = crate::evo_display::configure_maxwell_bar1_only(
                     gpu_id,
@@ -6555,6 +6559,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     legacy_bar1_size,
                 );
             }
+            unsafe extern "C" {
+                fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
+            }
+            nv_rs_bringup_note(pci, 0x4d31_0904, u32::from(crate::evo_display::has_bar1_slot(gpu_id)));
+            nv_rs_bringup_note(pci, 0x4d31_0905, (legacy_bar1_size >> 20) as u32);
             let userd_res = if crate::evo_display::has_bar1_slot(gpu_id) {
                 let _userd_guard = RmapiNodeLockGuard::acquire();
                 if let Some(engine) =
