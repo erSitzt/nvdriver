@@ -6026,7 +6026,10 @@ pub(crate) unsafe fn uvm_gpu_uses_mmu_v1_big_128k(gpu_id: u32) -> bool {
         .and_then(|node| node.gpus.facts(gpu_id))
         .is_some_and(|f| {
             let [arch, imp, _] = f.arch();
-            matches!(arch, 0x110 | 0x120) && !(arch == 0x120 && matches!(imp, 0 | 4 | 6))
+            // TEST ONLY: GM107 (0x117) runs 64 KiB here
+            matches!(arch, 0x110 | 0x120)
+                && !(arch == 0x120 && matches!(imp, 0 | 4 | 6))
+                && !(arch == 0x110 && imp == 7)
         })
 }
 

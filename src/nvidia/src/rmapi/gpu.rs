@@ -3295,7 +3295,7 @@ impl GpuFacts {
         let family = ArchFamily::from_boot42_arch(self.arch()[0] >> 4);
         vaspace::default_big_page(
             self.mmu_format(),
-            !matches!(family, Some(ArchFamily::Maxwell1)),
+            true || !matches!(family, Some(ArchFamily::Maxwell1)), // TEST ONLY: 64 KiB on GM10x
         )
     }
     /// Total usable framebuffer size, including the driver's existing 512 MiB fallback

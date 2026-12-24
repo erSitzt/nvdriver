@@ -9572,8 +9572,15 @@ impl LiveEngine {
     pub(crate) fn is_maxwell_per_vas_big_page(&self) -> bool {
         matches!(
             self.arch_mode,
-            EngineArchMode::Maxwell(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206)
+            EngineArchMode::Maxwell(
+                ChipId::Gm107 | ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206
+            )
         )
+    }
+
+    /// TEST ONLY: GM107 has no per-PDB big-page bit, 64 KiB is global.
+    fn pdb_has_big_page_bit(&self) -> bool {
+        !matches!(self.arch_mode, EngineArchMode::Maxwell(ChipId::Gm107))
     }
 
     /// Returns the Maxwell MMU v1 big-page shift (`16` for 64 KiB on GM20x) or
@@ -9589,7 +9596,7 @@ impl LiveEngine {
 
     fn inst_pdb_value_for_root(&self, root: UvmPageDirectoryRoot) -> u64 {
         if self.arch_mode.is_maxwell() {
-            inst_pdb_value_v1(root, self.is_maxwell_per_vas_big_page())
+            inst_pdb_value_v1(root, self.is_maxwell_per_vas_big_page() && self.pdb_has_big_page_bit())
         } else {
             inst_pdb_value(root)
         }
@@ -11059,7 +11066,7 @@ impl LiveEngine {
         }
 
         // Maxwell2 (`GM200`) instance block (`_nv040836rm`): bit 11 = 64 KiB big page, NO PDB_VER2.
-        let pdb_lo = ((pdb as u32) & !0xfff) | (1 << 11);
+        let pdb_lo = ((pdb as u32) & !0xfff) | (u32::from(self.pdb_has_big_page_bit()) << 11);
         let pdb_hi = ((pdb >> 32) as u32) & 0xff;
         self.pramin_write32_checked(scratch_inst + 0x200, pdb_lo).ok()?;
         self.pramin_write32_checked(scratch_inst + 0x204, pdb_hi).ok()?;
@@ -11161,12 +11168,13 @@ impl LiveEngine {
             first_err: None,
             first_err_offset: 0,
         };
-        let out = nv_rs_core::gpu::gr_golden::create_golden_diag_gm200(
-            &mut checked_io,
-            scratch_inst,
-            golden,
-            &global_cbs,
-        );
+        let gm107 = matches!(checked_io.engine.arch_mode, EngineArchMode::Maxwell(ChipId::Gm107));
+        let create = if gm107 {
+            nv_rs_core::gpu::gr_golden::create_golden_diag_gm107::<CheckedGoldenIo<'_>>
+        } else {
+            nv_rs_core::gpu::gr_golden::create_golden_diag_gm200::<CheckedGoldenIo<'_>>
+        };
+        let out = create(&mut checked_io, scratch_inst, golden, &global_cbs);
         let first_err = checked_io.first_err;
         let first_err_offset = checked_io.first_err_offset;
         if out.unload_failed {
