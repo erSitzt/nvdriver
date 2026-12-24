@@ -171,6 +171,52 @@ pub fn resolve_pcie_gen_action_for_bdf(
     }
 }
 
+/// Saved upstream bridge Link Control 2 Target Link Speed (`TLS[3:0]`), shared by both the
+/// opt-in override and automatic legacy BIF link-speed transitions.
+///
+/// Only raises (and later restores) a valid non-zero PCIe generation (`1..=0xf`) strictly below
+/// `target`. A `0` baseline is unprogrammed/unrestorable and left untouched; values `>= target`
+/// (including Gen4..Gen6 bridges) are already sufficient and preserved untouched.
+struct UpstreamTlsState {
+    prev_tls: Option<u32>,
+}
+
+impl UpstreamTlsState {
+    fn raise(
+        target: PcieSpeed,
+        get_upstream_tls: impl FnOnce() -> i32,
+        set_upstream_tls: &mut impl FnMut(u32) -> i32,
+    ) -> Result<Self, NvStatus> {
+        let prev_raw = get_upstream_tls();
+        if prev_raw < 0 {
+            return Err(NvStatus(0x56));
+        }
+        let prev = prev_raw as u32;
+        if (1..=0xf).contains(&prev) && prev < target as u32 {
+            if set_upstream_tls(target as u32) != 0 {
+                return Err(NvStatus(0x56));
+            }
+            Ok(Self {
+                prev_tls: Some(prev),
+            })
+        } else {
+            Ok(Self { prev_tls: None })
+        }
+    }
+
+    fn restore(
+        &mut self,
+        set_upstream_tls: &mut impl FnMut(u32) -> i32,
+        cleanup_status: &mut Option<NvStatus>,
+    ) {
+        if let Some(prev) = self.prev_tls.take() {
+            if set_upstream_tls(prev) != 0 {
+                update_cleanup_err(cleanup_status, NvStatus(0x56));
+            }
+        }
+    }
+}
+
 /// Applies an opt-in PCIe link-speed override with upstream bridge coordination:
 /// - Validates `req_gen` in `u32` before narrowing (rejecting out-of-range values like `258`).
 /// - Clamps to `min(device_max, upstream_max)`.
@@ -203,29 +249,16 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     if before >= effective {
         return Ok(Some((before, effective, before)));
     }
-    let prev_upstream_raw = get_upstream_tls();
-    if prev_upstream_raw < 0 {
-        return Err(LegacyBifError::primary(NvStatus(0x56)));
-    }
-    let prev_upstream = prev_upstream_raw as u32;
-    // Preserve an already-sufficient upstream target (e.g. Gen6 bridge `TLS == 6` when raising
-    // a Gen3 endpoint) rather than lowering it; only write and roll back when raising TLS.
-    let upstream_raised = prev_upstream < effective as u32;
-    if upstream_raised && set_upstream_tls(effective as u32) != 0 {
-        return Err(LegacyBifError::primary(NvStatus(0x56)));
-    }
+    let mut upstream_tls =
+        UpstreamTlsState::raise(effective, get_upstream_tls, &mut set_upstream_tls)
+            .map_err(LegacyBifError::primary)?;
     match bif.retrain_to_effective_speed_deferred(io, before, effective, true, &mut delay_us) {
         Ok((before, after)) => Ok(Some((before, effective, after))),
         Err((status, endpoint_rollback)) => {
             let mut cleanup_status = None;
             // Restore both saved targets (bridge TLS + endpoint LCS2) independently before
             // requesting a single recovery retrain and waiting for training to settle.
-            if upstream_raised
-                && (1..=0xf).contains(&prev_upstream)
-                && set_upstream_tls(prev_upstream) != 0
-            {
-                update_cleanup_err(&mut cleanup_status, NvStatus(0x56));
-            }
+            upstream_tls.restore(&mut set_upstream_tls, &mut cleanup_status);
             if let Some((orig_lcs2, retrain_triggered)) = endpoint_rollback {
                 if let Err(err) = PcieBifState::rollback_endpoint_target(
                     io,
@@ -478,6 +511,9 @@ struct XpLinkChangeError {
 fn trigger_pascal_xp_link_change<R: RegisterIo>(
     io: &mut R,
     target: PcieSpeed,
+    upstream_tls: &mut UpstreamTlsState,
+    set_upstream_tls: &mut impl FnMut(u32) -> i32,
+    saved_lcs2: Option<u32>,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(PcieSpeed, PcieSpeed), XpLinkChangeError> {
     let fail_primary = |status| XpLinkChangeError {
@@ -549,12 +585,55 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
 
     let mut cleanup_err: Option<NvStatus> = None;
     if res.is_err() {
+        // Restore upstream bridge TLS before any recovery retrain back to `before`.
+        upstream_tls.restore(set_upstream_tls, &mut cleanup_err);
         if let Some(orig_width_bits) = programmed_cfg0_width {
             match poll_xp_link_config_idle(io, delay_us)
                 .and_then(|_| poll_settled_link_speed(io, delay_us))
             {
-                Ok(restore_rate) => {
-                    if let Err(err) = restore_xp_cfg0_rate_idle(io, restore_rate, orig_width_bits) {
+                Ok(settled_rate) => {
+                    if settled_rate != before {
+                        // Partial promotion (e.g. Gen1 -> Gen2 when requesting Gen3): restore
+                        // endpoint LCS2 and trigger a recovery XP link change back to `before`
+                        // while ASPM-disable / `0x88150` / `0x8b8c0` are still active so link
+                        // speed, CFG0, LCS2, and upstream TLS stay coherent.
+                        if let Some(orig_lcs2) = saved_lcs2 {
+                            if let Err(err) = io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2) {
+                                update_cleanup_err(&mut cleanup_err, err);
+                            }
+                        }
+                        let recover = (|| -> Result<(), NvStatus> {
+                            let cfg0_base = poll_xp_link_config_idle(io, delay_us)?;
+                            let cfg0_recover = (cfg0_base & !0x007c_0000)
+                                | pascal_link_rate_bits(before)
+                                | orig_width_bits;
+                            let mut latched = false;
+                            for _ in 0..20 {
+                                io.write32(NV_XP_PL_LINK_CONFIG_0, cfg0_recover)?;
+                                if io.read32(NV_XP_PL_LINK_CONFIG_0)? == cfg0_recover {
+                                    latched = true;
+                                    break;
+                                }
+                                delay_us(50);
+                            }
+                            if !latched {
+                                return Err(NvStatus(0x65));
+                            }
+                            let trigger = (cfg0_recover & !0xf) | 0x1;
+                            io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
+                            poll_xp_link_config_idle(io, delay_us)?;
+                            let recovered = poll_settled_link_speed(io, delay_us)?;
+                            if recovered != before {
+                                return Err(NvStatus(0x65));
+                            }
+                            restore_xp_cfg0_rate_idle(io, before, orig_width_bits)
+                        })();
+                        if let Err(err) = recover {
+                            update_cleanup_err(&mut cleanup_err, err);
+                        }
+                    } else if let Err(err) =
+                        restore_xp_cfg0_rate_idle(io, settled_rate, orig_width_bits)
+                    {
                         update_cleanup_err(&mut cleanup_err, err);
                     }
                 }
@@ -733,27 +812,27 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         return Ok(Some((before, target, before)));
     }
 
-    let prev_upstream_raw = get_upstream_tls();
-    if prev_upstream_raw < 0 {
-        let mut cleanup_status = None;
-        rollback_prereqs!(io, true, &mut cleanup_status);
-        return Err(LegacyBifError {
-            status: NvStatus(0x56),
-            cleanup_status,
-        });
-    }
-    let prev_upstream = prev_upstream_raw as u32;
-    let raised_upstream = (1..=5).contains(&prev_upstream) && prev_upstream < target as u32;
-    if raised_upstream && set_upstream_tls(target as u32) != 0 {
-        let mut cleanup_status = None;
-        rollback_prereqs!(io, true, &mut cleanup_status);
-        return Err(LegacyBifError {
-            status: NvStatus(0x56),
-            cleanup_status,
-        });
-    }
+    let mut upstream_tls =
+        match UpstreamTlsState::raise(target, get_upstream_tls, &mut set_upstream_tls) {
+            Ok(state) => state,
+            Err(status) => {
+                let mut cleanup_status = None;
+                rollback_prereqs!(io, true, &mut cleanup_status);
+                return Err(LegacyBifError {
+                    status,
+                    cleanup_status,
+                });
+            }
+        };
 
-    match trigger_pascal_xp_link_change(io, target, &mut delay_us) {
+    match trigger_pascal_xp_link_change(
+        io,
+        target,
+        &mut upstream_tls,
+        &mut set_upstream_tls,
+        s_lcs2,
+        &mut delay_us,
+    ) {
         Ok((b, after)) => Ok(Some((b, target, after))),
         Err(XpLinkChangeError {
             mut error,
@@ -761,9 +840,7 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         }) => {
             if !promoted {
                 let mut outer_cleanup = error.cleanup_status;
-                if raised_upstream && set_upstream_tls(prev_upstream) != 0 {
-                    update_cleanup_err(&mut outer_cleanup, NvStatus(0x56));
-                }
+                upstream_tls.restore(&mut set_upstream_tls, &mut outer_cleanup);
                 // Preserve `cfg0`'s settled link-rate bits and idle directive rather than
                 // restoring an arbitrary pre-existing rate mismatch (e.g. Gen3 over Gen1).
                 rollback_prereqs!(io, false, &mut outer_cleanup);
@@ -854,8 +931,9 @@ impl PcieBifState {
     }
 
     /// Restores the endpoint's saved `NV_XVE_LINK_CONTROL_STATUS_2` target and, if a retrain had
-    /// already been kicked off, issues a recovery retrain strobe (optionally waiting for training
-    /// to settle).
+    /// already been kicked off, waits for any in-flight training to clear before issuing a
+    /// recovery retrain strobe (and when `wait_for_settle` is true, verifies the link settles
+    /// back to `<= orig_lcs2` speed).
     fn rollback_endpoint_target(
         io: &mut impl RegisterIo,
         orig_lcs2: u32,
@@ -865,10 +943,28 @@ impl PcieBifState {
     ) -> Result<(), NvStatus> {
         io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2)?;
         if retrain_triggered {
-            let cur1 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
+            // Do not issue a recovery retrain strobe while prior training is still active;
+            // otherwise hardware can ignore the strobe and the post-strobe poll can mistake
+            // completion of the original request for successful recovery.
+            let cur1 = if wait_for_settle {
+                Self::wait_for_link_training_clear(io, delay_us)?
+            } else {
+                let st = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
+                if (st & LINK_STATUS_TRAINING_BIT) != 0 {
+                    return Err(NvStatus(0x65));
+                }
+                st
+            };
             io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
             if wait_for_settle {
-                Self::wait_for_link_training_clear(io, delay_us)?;
+                let settled = Self::wait_for_link_training_clear(io, delay_us)?;
+                if let Some(orig_speed) = PcieSpeed::from_raw((orig_lcs2 & 0xf) as u8) {
+                    let after =
+                        PcieSpeed::from_raw(((settled >> 16) & 0xf) as u8).ok_or(NvStatus(0x56))?;
+                    if after > orig_speed {
+                        return Err(NvStatus(0x65));
+                    }
+                }
             }
         }
         Ok(())
@@ -1326,24 +1422,31 @@ mod tests {
         assert_eq!(gen5_upstream_tls, 5);
         assert_eq!(gen5_regs.lcs2, 5);
 
+        // Shared LCS / LCS2 register-read dispatch for simple override fixtures (AGENTS.md §4).
+        fn read_lcs_pair(offset: u32, lcs: u32, lcs2: u32) -> Result<u32, NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => Ok(lcs),
+                NV_XVE_LINK_CONTROL_STATUS_2 => Ok(lcs2),
+                _ => Ok(0),
+            }
+        }
+
         // Timed-out retrain must roll back both GPU lcs2 and upstream bridge TLS to Gen1,
         // and report recovery retrain timeout in `cleanup_status`.
         struct StuckAfterRetrainRegs {
             lcs: u32,
             lcs2: u32,
+            retrains: u32,
         }
         impl RegisterIo for StuckAfterRetrainRegs {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                match offset {
-                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
-                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
-                    _ => Ok(0),
-                }
+                read_lcs_pair(offset, self.lcs, self.lcs2)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
                 match offset {
                     NV_XVE_LINK_CONTROL_STATUS => {
                         if (value & LINK_CTRL_RETRAIN_BIT) != 0 {
+                            self.retrains += 1;
                             self.lcs |= LINK_STATUS_TRAINING_BIT;
                         }
                     }
@@ -1356,6 +1459,7 @@ mod tests {
         let mut stuck = StuckAfterRetrainRegs {
             lcs: 1 << 16,
             lcs2: 1,
+            retrains: 0,
         };
         let mut bridge_tls = 1u32;
         let init_bridge = bridge_tls as i32;
@@ -1380,6 +1484,8 @@ mod tests {
         );
         assert_eq!(stuck.lcs2 & 0xf, 1);
         assert_eq!(bridge_tls, 1);
+        // Recovery must NOT issue a second retrain strobe while prior training never cleared.
+        assert_eq!(stuck.retrains, 1);
 
         // Successful retrain retains the new upstream bridge TLS.
         struct PromotingBifRegs {
@@ -1388,11 +1494,7 @@ mod tests {
         }
         impl RegisterIo for PromotingBifRegs {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                match offset {
-                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
-                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
-                    _ => Ok(0),
-                }
+                read_lcs_pair(offset, self.lcs, self.lcs2)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
                 match offset {
@@ -3134,5 +3236,267 @@ mod tests {
         assert_eq!(regs.lcs2 & 0xf, 1);
         assert_eq!((regs.lcs >> 16) & 0xf, 1);
         assert_eq!(regs.retrains, 2);
+    }
+
+    #[test]
+    fn override_zero_upstream_tls_never_written_and_recovery_waits_for_idle() {
+        // 1. Zero upstream TLS (unprogrammed/unrestorable) must never be written on the override
+        //    path, matching the automatic legacy BIF path.
+        struct FailRetrainRegs {
+            lcs: u32,
+            lcs2: u32,
+        }
+        impl RegisterIo for FailRetrainRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XVE_LINK_CONTROL_STATUS_2 {
+                    self.lcs2 = value;
+                }
+                Ok(())
+            }
+        }
+        let mut regs = FailRetrainRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+        };
+        let mut writes = 0u32;
+        let res = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 0,
+            |_| {
+                writes += 1;
+                0
+            },
+            &mut regs,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(LegacyBifError {
+                status: NvStatus(0x65),
+                cleanup_status: None,
+            })
+        );
+        assert_eq!(writes, 0);
+
+        // 2. When initial training times out and clears during recovery wait, rollback waits for
+        //    training idle before issuing recovery retrain and verifies the settled speed.
+        struct DelayedIdleRecoveryRegs {
+            lcs: u32,
+            lcs2: u32,
+            busy_reads: u32,
+            retrains: u32,
+            strobed_while_busy: bool,
+        }
+        impl RegisterIo for DelayedIdleRecoveryRegs {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.busy_reads > 0 {
+                            self.busy_reads -= 1;
+                            if self.busy_reads == 0 {
+                                self.lcs &= !LINK_STATUS_TRAINING_BIT;
+                            }
+                        }
+                        Ok(self.lcs)
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        self.lcs2 = value;
+                        Ok(())
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if (value & LINK_CTRL_RETRAIN_BIT) != 0 {
+                            if (self.lcs & LINK_STATUS_TRAINING_BIT) != 0 {
+                                self.strobed_while_busy = true;
+                            }
+                            self.retrains += 1;
+                            if self.retrains == 1 {
+                                // Stay busy past the 200-poll initial wait, then settle at Gen2.
+                                self.busy_reads = 205;
+                                self.lcs = (16 << 20) | (2 << 16) | LINK_STATUS_TRAINING_BIT;
+                            } else {
+                                // Recovery retrain settles cleanly at Gen1.
+                                self.lcs = (16 << 20) | (1 << 16);
+                            }
+                        }
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+        }
+        let mut delayed = DelayedIdleRecoveryRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            busy_reads: 0,
+            retrains: 0,
+            strobed_while_busy: false,
+        };
+        let mut bridge_tls = 1u32;
+        let res2 = apply_pcie_gen_override_with_upstream(
+            3,
+            PcieSpeed::Gen3,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut delayed,
+            |_| {},
+        );
+        assert_eq!(
+            res2,
+            Err(LegacyBifError {
+                status: NvStatus(0x65),
+                cleanup_status: None,
+            })
+        );
+        assert!(!delayed.strobed_while_busy);
+        assert_eq!(delayed.retrains, 2);
+        assert_eq!(bridge_tls, 1);
+        assert_eq!(delayed.lcs2 & 0xf, 1);
+        assert_eq!((delayed.lcs >> 16) & 0xf, 1);
+    }
+
+    #[test]
+    fn automatic_legacy_bif_partial_promotion_recovers_back_to_initial_speed() {
+        // Automatic path requesting Gen3 from Gen1 settles partially at Gen2 on all 11 attempts;
+        // rollback must restore upstream TLS + LCS2, trigger XP recovery back to Gen1, and leave
+        // CFG0, LCS2, upstream TLS, and negotiated link speed coherently at Gen1.
+        struct AutoPartialMock {
+            regs: [u32; 16],
+            xp_triggers: u32,
+            recover_to_gen1: bool,
+        }
+        impl AutoPartialMock {
+            fn idx(offset: u32) -> Option<usize> {
+                Some(match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => 0,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => 1,
+                    NV_XVE_DEVICE_CONTROL_STATUS => 2,
+                    NV_XVE_PRIV_XV_0 => 3,
+                    NV_XVE_PRIV_MISC_1 => 4,
+                    NV_XVE_PRIV_MISC_2 => 5,
+                    NV_XVE_PRIV_XV_708 => 6,
+                    NV_XP_DL_MGR_0 => 7,
+                    NV_XP_CYA_8B940 => 8,
+                    NV_XP_PL_LINK_CONFIG_0 => 9,
+                    NV_XP_PL_CYA_0 => 10,
+                    NV_XP_PL_CYA_1 => 11,
+                    NV_XP_CYA_8C300 => 12,
+                    NV_XP_CYA_8C384 => 13,
+                    NV_THERM_PCIE_GEN_CTRL => 14,
+                    NV_XVE_PRIV_XV_BLKCG2_PCIE => 15,
+                    _ => return None,
+                })
+            }
+            fn new(recover_to_gen1: bool) -> Self {
+                let mut regs = [0u32; 16];
+                regs[0] = (16 << 20) | (1 << 16); // Gen1 x16
+                regs[1] = 1; // LCS2 target Gen1
+                regs[9] = 0x0040_0000; // CFG0 Gen1 x16 idle
+                regs[10] = 0x0000_0000; // NV_XP_PL_CYA_0 (0x8c1c0) straps: Gen3 capable
+                regs[15] = (1 << 12) | 1; // NV_XVE_PRIV_XV_BLKCG2_PCIE: Gen2 + Gen3 capable
+                Self {
+                    regs,
+                    xp_triggers: 0,
+                    recover_to_gen1,
+                }
+            }
+        }
+        impl RegisterIo for AutoPartialMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(Self::idx(offset).map_or(0, |i| self.regs[i]))
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if let Some(i) = Self::idx(offset) {
+                    if offset == NV_XP_PL_LINK_CONFIG_0 && (value & 0x1) != 0 {
+                        self.xp_triggers += 1;
+                        let rate_bits = value & 0x000c_0000;
+                        if rate_bits == pascal_link_rate_bits(PcieSpeed::Gen3) {
+                            // Partial promotion: settles at Gen2 instead of Gen3.
+                            self.regs[0] = (16 << 20) | (2 << 16);
+                        } else if rate_bits == pascal_link_rate_bits(PcieSpeed::Gen1)
+                            && self.recover_to_gen1
+                        {
+                            self.regs[0] = (16 << 20) | (1 << 16);
+                        }
+                        self.regs[i] = value & !0x1f;
+                    } else {
+                        self.regs[i] = value;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        // Case A: recovery XP link change returns link cleanly to Gen1.
+        let mut mock_ok = AutoPartialMock::new(true);
+        let mut bridge_tls = 1u32;
+        let res_ok = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 1,
+            |v| {
+                bridge_tls = v;
+                0
+            },
+            &mut mock_ok,
+            |_| {},
+        );
+        assert_eq!(
+            res_ok,
+            Err(LegacyBifError {
+                status: NvStatus(0xffff),
+                cleanup_status: None,
+            })
+        );
+        assert_eq!(bridge_tls, 1);
+        assert_eq!(mock_ok.regs[1] & 0xf, 1);
+        assert_eq!((mock_ok.regs[0] >> 16) & 0xf, 1);
+        assert_eq!(
+            mock_ok.regs[9] & 0x000c_0000,
+            pascal_link_rate_bits(PcieSpeed::Gen1)
+        );
+        assert_eq!(mock_ok.xp_triggers, 12); // 11 Gen3 attempts + 1 Gen1 recovery
+
+        // Case B: recovery XP link change stays stuck at Gen2 -> reports cleanup error `0x65`.
+        let mut mock_stuck = AutoPartialMock::new(false);
+        let mut bridge_tls2 = 1u32;
+        let res_stuck = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 1,
+            |v| {
+                bridge_tls2 = v;
+                0
+            },
+            &mut mock_stuck,
+            |_| {},
+        );
+        assert_eq!(
+            res_stuck,
+            Err(LegacyBifError {
+                status: NvStatus(0xffff),
+                cleanup_status: Some(NvStatus(0x65)),
+            })
+        );
+        assert_eq!(bridge_tls2, 1);
+        assert_eq!(mock_stuck.regs[1] & 0xf, 1);
     }
 }
