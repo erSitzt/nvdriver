@@ -5846,7 +5846,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         // cold start. The golden image in VRAM stays valid.
                         let rc = match gm107_netlist.as_ref().filter(|_| gm107_netlist_booted) {
                             Some(netlist) => lease.lock_register_io().and_then(|mut guard| {
-                                boot_gm107_netlist_fecs(&mut guard, netlist)?.map(|_| ()).ok_or(-5)
+                                let (mut extra, mut geometry) = ([0u64; 3], ([0u8; 32], 0u8, 0u8));
+                                boot_gm107_netlist_fecs(
+                                    &mut guard, netlist, pci, &mut extra, &mut geometry,
+                                )
+                                .and_then(|size| size.map(|_| ()).ok_or(-5))
                             }),
                             None => Err(-95),
                         };
