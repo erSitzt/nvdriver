@@ -10916,19 +10916,13 @@ impl LiveEngine {
             fn read32(&mut self, offset: u32) -> u32 {
                 match self.engine.pci_read32_checked(u64::from(offset)) {
                     Ok(v) => {
-                        // Only fail globally on a confirmed PCIe link-drop (all-1s on both
-                        // the target register and PMC_BOOT_0); per-register PRI fault words
-                        // (`0xbadf_xxxx`) on optional/floorswept GM200 registers are handled
-                        // explicitly inside `gr_golden` (polls fail with TIMEOUT, probes fall
-                        // back, and RMWs skip writeback).
+                        // Fail closed on all-ones operational readbacks (`0xffff_ffff`);
+                        // per-register PRI fault words (`0xbadf_xxxx`) on optional/floorswept
+                        // GM200 registers remain handled explicitly inside `gr_golden` (polls
+                        // fail with TIMEOUT, probes fall back, and RMWs skip writeback).
                         if v == u32::MAX && self.first_err.is_none() {
-                            match self.engine.pci_read32_checked(0) {
-                                Ok(boot0) if boot0 != u32::MAX => {}
-                                _ => {
-                                    self.first_err = Some(status::INVALID_STATE);
-                                    self.first_err_offset = offset;
-                                }
-                            }
+                            self.first_err = Some(status::INVALID_STATE);
+                            self.first_err_offset = offset;
                         }
                         v
                     }
@@ -16616,8 +16610,12 @@ impl Engine for LiveEngine {
         if wait {
             if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
                 let st = self.gv100_wait_group_off(group & 0xfff, timeout_us);
-                self.flush_bus();
-                return st;
+                let flushed = self.flush_bus_checked();
+                return if st != status::OK {
+                    st
+                } else {
+                    flushed.err().unwrap_or(status::OK)
+                };
             }
             use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
             let st = preempt_wait_loop(
