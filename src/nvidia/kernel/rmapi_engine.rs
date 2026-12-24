@@ -1826,9 +1826,11 @@ const RUNLIST_PREEMPT_REG: u64 = 0x2638;
 /// Default Maxwell group preempt limit, stock's 4 s (stock divergence SD-110). A Tesla M10 stops
 /// compute only when the running grid has ended, and a teardown releases the group's memory next.
 const MAXWELL_PREEMPT_LIMIT_US: u32 = 4_000_000;
-/// Limit for a group that has already used up [`MAXWELL_PREEMPT_LIMIT_US`]: a teardown waits about
-/// a dozen times for the same group, under the RM node lock.
+/// Limit while an earlier default wait ran out less than [`MAXWELL_PREEMPT_OVERDUE_NS`] ago: a
+/// teardown waits about a dozen times in a row, under the RM node lock. For the whole engine, not
+/// for one group: the groups share the graphics engine that did not stop.
 const MAXWELL_PREEMPT_RETRY_US: u32 = 50_000;
+const MAXWELL_PREEMPT_OVERDUE_NS: u64 = 1_000_000_000;
 /// `TSG_PREEMPT_REG` bit 20: the preempt is still pending.
 const TSG_PREEMPT_PENDING: u32 = 1 << 20;
 const MAX_RUNLISTS: usize = 16;
@@ -2543,7 +2545,7 @@ pub struct LiveEngine {
     /// scheduling restoration are both confirmed; blocks publishing `CeState::Loaded`.
     pub ce_topo_hw_dirty: bool,
     /// Maxwell: the group whose preempt used up the whole limit. Its next waits are short.
-    preempt_overdue: Option<u32>,
+    preempt_overdue_ns: Option<u64>,
     /// Bitmask of client/UVM/GR runlists preempted for a CE topology switch whose post-switch
     /// resubmission has not yet been confirmed.
     pub ce_topo_resubmit_mask: u32,
@@ -2866,7 +2868,7 @@ impl LiveEngine {
             ce_pce2lce_key: u64::MAX,
             ce_topo_switch_pending: false,
             ce_topo_hw_dirty: false,
-            preempt_overdue: None,
+            preempt_overdue_ns: None,
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
             ce_topo_async_sched_restore_mask: 0,
@@ -10213,19 +10215,19 @@ impl LiveEngine {
         })
     }
 
-    /// Waits until the preempt of `group` written to `TSG_PREEMPT` is done: TIMEOUT (0x65) after
-    /// `timeout_us`, by default [`MAXWELL_PREEMPT_LIMIT_US`]; INVALID_STATE when the register
-    /// cannot be read.
-    fn maxwell_wait_preempt(&mut self, group: u32, timeout_us: Option<u32>) -> NvStatus {
-        let overdue = self.preempt_overdue == Some(group);
+    /// Waits until the preempt written to `TSG_PREEMPT` is done: TIMEOUT (0x65) after `timeout_us`,
+    /// by default [`MAXWELL_PREEMPT_LIMIT_US`]; INVALID_STATE when the register cannot be read.
+    fn maxwell_wait_preempt(&mut self, timeout_us: Option<u32>) -> NvStatus {
+        let now = crate::clock::LinuxClock.monotonic_ns();
+        let overdue = self
+            .preempt_overdue_ns
+            .is_some_and(|ran_out| now.saturating_sub(ran_out) < MAXWELL_PREEMPT_OVERDUE_NS);
         let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
         let st = wait_while(timeout_us.unwrap_or(default), || {
             self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
         });
-        if st == status::OK && overdue {
-            self.preempt_overdue = None;
-        } else if st == status::TIMEOUT && timeout_us.is_none() {
-            self.preempt_overdue = Some(group);
+        if st == status::TIMEOUT && timeout_us.is_none() {
+            self.preempt_overdue_ns = Some(crate::clock::LinuxClock.monotonic_ns());
         }
         st
     }
@@ -10251,7 +10253,7 @@ impl LiveEngine {
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         if self.arch_mode.is_maxwell() {
-            let st = self.maxwell_wait_preempt(group & 0xfff, None);
+            let st = self.maxwell_wait_preempt(None);
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         let lost = core::cell::Cell::new(false);
@@ -11430,6 +11432,13 @@ impl LiveEngine {
         }
         if let Some(binding) = &mut self.pascal_userd_bar1 {
             binding.ready = true;
+        }
+        // An MMU fault blocks its runlist in `0x262c` until software acknowledges it, and the block
+        // outlives a GR reset and the module. Drop what an earlier runtime left behind.
+        let blocked = self.pci_read32_checked(0x262c).map_err(|_| tl(line!(), -5))?;
+        if !is_pri_fault_word(blocked) && blocked != 0 {
+            unsafe { nv_rs_bringup_note(self.pci, 0x4d31_0906, blocked) };
+            self.pci_write32_checked(0x262c, blocked).map_err(|_| tl(line!(), -5))?;
         }
         self.arm_maxwell_irq().map_err(|e| tl(line!(), e))?;
         Ok(())
@@ -15071,12 +15080,13 @@ fn wait_while(budget_us: u32, mut busy: impl FnMut() -> Option<bool>) -> NvStatu
             return status::TIMEOUT;
         }
         // SAFETY: both only delay the calling thread. It may sleep: the live engines are used
-        // under the RM node lock, a mutex, never in atomic context.
+        // under the RM node lock, a mutex, never in atomic context. A pending signal does not end
+        // this sleep, unlike `nv_rs_os_schedule_tick`: the caller may be a killed process.
         unsafe {
             if waited < 1_000 {
                 nv_rs_os_busy_us(1);
             } else {
-                nv_rs_os_schedule_tick();
+                nv_rs_os_sleep_us(1_000);
             }
         }
     }
@@ -16934,7 +16944,7 @@ impl Engine for LiveEngine {
             }
             use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
             if self.arch_mode.is_maxwell() {
-                let st = self.maxwell_wait_preempt(group & 0xfff, timeout_us);
+                let st = self.maxwell_wait_preempt(timeout_us);
                 if st != status::OK {
                     return st;
                 }
