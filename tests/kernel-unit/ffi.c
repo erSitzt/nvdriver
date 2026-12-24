@@ -1285,3 +1285,9 @@ void nv_rs_rmapi_revoke_runtime_userd(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
+bool nv_rs_pci_get(void *) { abort(); }
+int nv_rs_pci_quiesce_dma(void *) { return 0; }
+void nv_rs_rmapi_runtime_userd_set_base(u32, u64) { abort(); }
+void nv_rs_os_busy_ms(u32) { abort(); }
+u32 nv_rs_os_context(void) { return 0; }
+u32 nv_rs_m10_p0_boost(void) { return 0; }

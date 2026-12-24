@@ -105,6 +105,38 @@ pub const fn va_indices_4k(va: u64, big_128k: bool) -> (u16, u16) {
     }
 }
 
+/// Number of 64 KiB (or 128 KiB) big-page PTEs per Maxwell MMU v1 big-page table (`1024 * 8 B = 8 KiB`).
+#[inline]
+pub const fn big_pt_slots() -> usize {
+    1 << 10
+}
+
+/// Size in bytes of a Maxwell MMU v1 big-page table (`8 KiB` in both 64 KiB and 128 KiB modes).
+#[inline]
+pub const fn big_pt_bytes() -> u32 {
+    (big_pt_slots() * 8) as u32
+}
+
+/// Returns `(pde_idx, pte_idx)` for a 64 KiB (when `!big_128k`) or 128 KiB big-page VA.
+#[inline]
+pub const fn va_indices_big(va: u64, big_128k: bool) -> (u16, u16) {
+    if big_128k {
+        (((va >> 27) & 0x1fff) as u16, ((va >> 17) & 0x3ff) as u16)
+    } else {
+        (((va >> 26) & 0x3fff) as u16, ((va >> 16) & 0x3ff) as u16)
+    }
+}
+
+/// Derives the `page`-th (`0..16`) 4 KiB Maxwell MMU v1 PTE inside a 64 KiB big PTE.
+///
+/// Both sysmem and vidmem/peer PTEs place `phys >> 12` starting at bit `4`, so for a
+/// 64 KiB-aligned base PTE, OR-ing `(page & 0xf) << 4` adds `page * 0x1000` while preserving
+/// valid/privilege/aperture/peer/read-only/volatile/kind bits.
+#[inline]
+pub const fn split_64k_pte(pte_64k: u64, page: usize) -> u64 {
+    pte_64k | (((page as u64) & 0xf) << 4)
+}
+
 /// Exact `make_pde_maxwell` (`uvm_maxwell_mmu.c:64-124`).
 #[inline]
 pub const fn make_pde(big: Option<(u64, bool)>, small: Option<(u64, bool)>) -> u64 {
