@@ -11452,6 +11452,13 @@ impl LiveEngine {
         if let Some(binding) = &mut self.pascal_userd_bar1 {
             binding.ready = true;
         }
+        // An MMU fault blocks its runlist in `0x262c` until software acknowledges it, and the block
+        // outlives a GR reset and the module. Drop what an earlier runtime left behind.
+        let blocked = self.pci_read32_checked(0x262c).map_err(|_| tl(line!(), -5))?;
+        if !is_pri_fault_word(blocked) && blocked != 0 {
+            unsafe { nv_rs_bringup_note(self.pci, 0x4d31_0906, blocked) };
+            self.pci_write32_checked(0x262c, blocked).map_err(|_| tl(line!(), -5))?;
+        }
         self.arm_maxwell_irq().map_err(|e| tl(line!(), e))?;
         Ok(())
     }
