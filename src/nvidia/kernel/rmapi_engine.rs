@@ -6327,6 +6327,14 @@ impl LiveEngine {
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
         let disabled = self.ccsr_set_checked(channel, false);
         let mut preempted = self.preempt_group_checked(gpu, group);
+        // nvidia-uvm drops the mappings of the channel after this call, so a grid that did not end
+        // has to leave the engine here. `0x2640`: the group on the graphics engine.
+        if preempted == status::TIMEOUT && self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107) {
+            let resident = self.rd32(0x2640) & 0x1fff == 0x1000 | (group & 0xfff);
+            if self.rc_reset_gm107_gr(false, Some(&|_| resident)) {
+                preempted = self.preempt_group_checked(gpu, group);
+            }
+        }
         if disabled == status::OK && preempted == status::OK {
             // Every access checked: a WFI pointer write or flush that failed is no stop.
             let cleared = self.pramin_write32_checked(instance.address + 0x210, 0x4).is_ok()
@@ -7356,7 +7364,14 @@ impl LiveEngine {
     ) -> bool {
         const ERR_EBUSY: i32 = -16;
         const ERR_EINPROGRESS: i32 = -115;
-        if self.pci.is_null() || self.arch_mode != EngineArchMode::VoltaGv100 {
+        if self.pci.is_null() {
+            return false;
+        }
+        if self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107) {
+            return runlist == 0
+                && self.rc_reset_gm107_gr(allow_shared_gr_reset, is_faulting_context);
+        }
+        if self.arch_mode != EngineArchMode::VoltaGv100 {
             return false;
         }
         let pmc_mask = if self.ce_topo_hw_dirty {
@@ -7436,6 +7451,53 @@ impl LiveEngine {
                 && (eng_rl & (1 << 20)) == 0;
         }
         cleared
+    }
+
+    /// GM107: takes a group whose preempt ran out off the graphics engine, while its memory is
+    /// still mapped. `true` once the preempt is done. The order is that of nouveau's
+    /// `nvkm_runl_rc`: hold the runlist, fault the engine, reset it, clear the fault block of the
+    /// runlist (`0x262c`), release the runlist. The block outlives an engine reset and the module.
+    #[inline(never)]
+    fn rc_reset_gm107_gr(
+        &mut self,
+        sole: bool,
+        is_faulting_context: Option<&dyn Fn(u64) -> bool>,
+    ) -> bool {
+        const ERR_EBUSY: i32 = -16;
+        const ERR_EINPROGRESS: i32 = -115;
+        let Some(orig_disabled) = self.pause_runlist_for_rc(0) else {
+            return false;
+        };
+        let faulting = |inst| is_faulting_context.is_some_and(|f| f(inst));
+        let intr_en = self.rd32(0x2140);
+        if intr_en == u32::MAX
+            || self.rd32(TSG_PREEMPT_REG) & TSG_PREEMPT_PENDING == 0
+            || !nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(
+                sole,
+                self.rd32(0x40_9b00),
+                true,
+                faulting,
+            )
+        {
+            let _ = self.restore_runlist_after_rc(0, orig_disabled);
+            return false;
+        }
+        self.wr32(0x2140, intr_en & 0xefff_ffff);
+        self.rc_trigger_engine_mmu_fault(0x2a30, &faulting);
+        // SAFETY: `pci` is the live device of this engine. Its runtime thread does the reset and
+        // does not take the RM node lock held here.
+        let rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
+        self.wr32(0x2a30, 0);
+        self.wr32(0x262c, 1);
+        self.clear_pfifo_pbdma_intrs();
+        self.wr32(0x2140, intr_en);
+        let bus_ok = self.flush_bus_checked().is_ok();
+        if rc == ERR_EBUSY || rc == ERR_EINPROGRESS || is_gr_reset_in_flight(self.pci) {
+            self.defer_sched_restore_after_gr_reset();
+            return false;
+        }
+        let restored = self.restore_runlist_after_rc(0, orig_disabled);
+        rc == 0 && bus_ok && restored && self.rd32(TSG_PREEMPT_REG) & TSG_PREEMPT_PENDING == 0
     }
 
     /// Submits `dwords` already encoded in `SCRUB_PB_SCRATCH` to the internal GV100 CE channel,
@@ -26987,6 +27049,82 @@ mod tests {
         let mut pool = LiveEnginePool::new();
         assert_eq!(pool.timestamp(0x100), [0, 0]);
         assert_eq!(pool.read_ptimer_checked(0x100), Err(status::NOT_SUPPORTED));
+    }
+
+    /// A grid that outlasts the preempt wait is reset off a GM107, on the RM path and on the one
+    /// of nvidia-uvm, but only when the stopped group is the one on the engine.
+    #[test]
+    fn gm107_resets_graphics_when_the_stopped_group_does_not_leave() {
+        use nv_rs_core::rmapi::channel::Engine;
+        unsafe extern "C" {
+            fn nv_rs_test_gr_reset_arm(armed: bool, rc: i32);
+            fn nv_rs_test_gr_reset_calls() -> u32;
+        }
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+        eng.arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        let instance = Instance { address: 0x1_fc07_d000, aperture: Aperture::Video };
+        let is_faulting = |inst: u64| inst == instance.address;
+        // The preempt is done some time after the engine fault, which the reset path waits for.
+        let pending_for = |us: u64| {
+            let end = crate::clock::LinuxClock.monotonic_ns() + us * 1_000;
+            let word = 0x0100_0000 | TSG_PREEMPT_PENDING;
+            mock.with(|m| {
+                m.busy_until.insert(TSG_PREEMPT_REG, (end, word));
+                m.reg_writes.clear();
+            });
+        };
+        mock.with(|m| {
+            m.sched_disabled = 0;
+            m.plain_regs.insert(0x40_9b00, 0x801f_c07d);
+            m.plain_regs.insert(0x2640, 0x9000_d006);
+        });
+        // SAFETY: host-test-only thread-local hooks in `tests/kernel-unit/ffi.c`.
+        let (arm, calls) = unsafe {
+            (|rc| nv_rs_test_gr_reset_arm(true, rc), || nv_rs_test_gr_reset_calls())
+        };
+        // The writes that end the recovery, in order, and whether runlist 0 is still held.
+        let ends = [(0x2a30, 0x100), (0x2a30, 0), (0x262c, 1)];
+        let acked = || {
+            mock.with(|m| {
+                let mut writes = m.reg_writes.clone();
+                writes.retain(|(reg, _)| [0x2a30, 0x262c].contains(reg));
+                assert!(writes.is_empty() || writes == ends, "{writes:x?}");
+                (u32::from(!writes.is_empty()), m.sched_disabled & 1)
+            })
+        };
+
+        arm(0);
+        pending_for(5_000);
+        assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert_eq!((calls(), acked()), (1, (1, 0)));
+
+        // Another group is on the engine, or the preempt is done by now: no reset.
+        arm(0);
+        pending_for(5_000);
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &|_| false));
+        pending_for(0);
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert_eq!((calls(), acked()), (0, (0, 0)));
+
+        // The stop of nvidia-uvm: group 6 is on the engine, group 7 is not.
+        let limit = u64::from(MAXWELL_PREEMPT_LIMIT_US);
+        for (group, resets) in [(6, 1), (7, 0)] {
+            arm(0);
+            pending_for(limit + 5_000);
+            let _ = eng.evict_ctx_checked(0x100, group, 0x10, instance);
+            assert_eq!((calls(), acked()), (resets, (resets, 0)), "{group}");
+        }
+
+        // A failed reset is no recovery.
+        arm(-5);
+        pending_for(5_000);
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        assert_eq!(acked(), (1, 0));
     }
 
     #[test]
