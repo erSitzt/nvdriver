@@ -10721,7 +10721,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 memory::PteArch::from_arch(facts.arch()[0], facts.is_gv100()),
                 facts.page_geometry(),
             ),
-            _ => (None, memory::PteArch::PreGm200, memory::PageGeometry::V2_DEFAULT),
+            _ => (
+                None,
+                memory::PteArch::PreGm200,
+                memory::PageGeometry::V2_DEFAULT,
+            ),
         };
         let Some(region) = region else {
             // No memory manager heap for this GPU (the first open has not built one).
@@ -10838,15 +10842,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if !self.classes.memory.has_room() {
             return status::INSUFFICIENT_RESOURCES;
         }
-        let (pte_arch, geom) = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .map_or((memory::PteArch::PreGm200, memory::PageGeometry::V2_DEFAULT), |f| {
+        let (pte_arch, geom) = self.gpus.facts_mut(device.gpu_id).map_or(
+            (memory::PteArch::PreGm200, memory::PageGeometry::V2_DEFAULT),
+            |f| {
                 (
                     memory::PteArch::from_arch(f.arch()[0], f.is_gv100()),
                     f.page_geometry(),
                 )
-            });
+            },
+        );
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
         let request = match memory::system_for_pte_arch(&mut reply, pte_arch, geom) {
@@ -11059,15 +11063,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let (pte_arch, geom) = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .map_or((memory::PteArch::PreGm200, memory::PageGeometry::V2_DEFAULT), |f| {
+        let (pte_arch, geom) = self.gpus.facts_mut(device.gpu_id).map_or(
+            (memory::PteArch::PreGm200, memory::PageGeometry::V2_DEFAULT),
+            |f| {
                 (
                     memory::PteArch::from_arch(f.arch()[0], f.is_gv100()),
                     f.page_geometry(),
                 )
-            });
+            },
+        );
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
