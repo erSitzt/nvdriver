@@ -8252,7 +8252,13 @@ mod tests {
                 space: 0,
                 internal: 0,
             };
-            let res = resources_for_arch(&mut p, Space::Framebuffer, PteArch::Gm200ToVolta, false);
+            let res = resources_for_arch(
+                &mut p,
+                Space::Framebuffer,
+                PteArch::Gm200ToVolta,
+                PageGeometry::V2_DEFAULT,
+                false,
+            );
             assert!(
                 res.is_ok(),
                 "depth={depth} zf={zformat} zs={zspacking}: {res:?}"
@@ -8284,7 +8290,13 @@ mod tests {
             internal: 0,
         };
         assert_eq!(
-            resources_for_arch(&mut s8_gm107, Space::Framebuffer, PteArch::PreGm200, false),
+            resources_for_arch(
+                &mut s8_gm107,
+                Space::Framebuffer,
+                PteArch::PreGm200,
+                PageGeometry::V2_DEFAULT,
+                false,
+            ),
             Err(status::INVALID_ARGUMENT)
         );
         let mut z24s8_gm107 = Params {
@@ -8295,7 +8307,8 @@ mod tests {
             &mut z24s8_gm107,
             Space::Framebuffer,
             PteArch::PreGm200,
-            false
+            PageGeometry::V2_DEFAULT,
+            false,
         )
         .is_ok());
         assert_eq!(z24s8_gm107.format, 0x46);
