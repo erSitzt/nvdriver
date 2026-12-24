@@ -1061,6 +1061,14 @@ const TSG_PREEMPT_REG: u64 = 0x2634;
 /// a hung group must reach the caller's recovery soon. A teardown waits once or more per channel;
 /// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
 const PREEMPT_LIMIT_US: u32 = 100_000;
+/// Default Maxwell group preempt limit, stock's 4 s (stock divergence SD-110). A Tesla M10 stops
+/// compute only when the running grid has ended, and a teardown releases the group's memory next.
+const MAXWELL_PREEMPT_LIMIT_US: u32 = 4_000_000;
+/// Limit for a group that has already used up [`MAXWELL_PREEMPT_LIMIT_US`]: a teardown waits about
+/// a dozen times for the same group, under the RM node lock.
+const MAXWELL_PREEMPT_RETRY_US: u32 = 50_000;
+/// `TSG_PREEMPT_REG` bit 20: the preempt is still pending.
+const TSG_PREEMPT_PENDING: u32 = 1 << 20;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
 const MAX_RUNLISTS: usize = 16;
 const RUNLIST_BYTES: u64 = 0x2_0000;
@@ -1703,6 +1711,8 @@ pub struct LiveEngine {
     /// `true` once CE topology reprogramming touches hardware until reset release and
     /// scheduling restoration are both confirmed; blocks publishing `CeState::Loaded`.
     pub ce_topo_hw_dirty: bool,
+    /// Maxwell: the group whose last default wait ran out ([`MAXWELL_PREEMPT_RETRY_US`]).
+    preempt_overdue: Option<u32>,
     /// Bitmask of client/UVM/GR runlists preempted for a CE topology switch whose post-switch
     /// resubmission has not yet been confirmed.
     pub ce_topo_resubmit_mask: u32,
@@ -1960,6 +1970,7 @@ impl LiveEngine {
             ce_pce2lce_key: u64::MAX,
             ce_topo_switch_pending: false,
             ce_topo_hw_dirty: false,
+            preempt_overdue: None,
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
             ce_topo_async_sched_restore_mask: 0,
@@ -6195,30 +6206,28 @@ impl LiveEngine {
     /// Waits until `group` is off the GPU ([`nv_rs_core::fifo::preempt::gv100_group_on_gpu`]):
     /// TIMEOUT (0x65) after `timeout_us`, by default [`PREEMPT_LIMIT_US`], on the clock;
     /// INVALID_STATE when a status word cannot be read. Its channels must be disabled, or the host
-    /// may load it again. Sleeps after the first millisecond (the callers hold mutexes only).
+    /// may load it again.
     fn gv100_wait_group_off(&self, group: u32, timeout_us: Option<u32>) -> NvStatus {
-        let start = crate::clock::LinuxClock.monotonic_ns();
-        let budget = u64::from(timeout_us.unwrap_or(PREEMPT_LIMIT_US));
-        loop {
-            match nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg)) {
-                None => return status::INVALID_STATE,
-                Some(false) => return status::OK,
-                Some(true) => {}
-            }
-            let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
-            if waited >= budget {
-                return NvStatus(0x65);
-            }
-            // SAFETY: both only delay the calling thread. It may sleep: the live engines are used
-            // under the RM node lock, a mutex, never in atomic context.
-            unsafe {
-                if waited < 1_000 {
-                    nv_rs_os_busy_us(1);
-                } else {
-                    nv_rs_os_schedule_tick();
-                }
-            }
+        wait_while(timeout_us.unwrap_or(PREEMPT_LIMIT_US), || {
+            nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg))
+        })
+    }
+
+    /// Waits until the preempt of `group` written to `TSG_PREEMPT` is done: TIMEOUT (0x65) after
+    /// `timeout_us`, by default [`MAXWELL_PREEMPT_LIMIT_US`]; INVALID_STATE when the register
+    /// cannot be read.
+    fn maxwell_wait_preempt(&mut self, group: u32, timeout_us: Option<u32>) -> NvStatus {
+        let overdue = self.preempt_overdue == Some(group);
+        let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
+        let st = wait_while(timeout_us.unwrap_or(default), || {
+            self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
+        });
+        if st == status::OK && overdue {
+            self.preempt_overdue = None;
+        } else if st == status::TIMEOUT && timeout_us.is_none() {
+            self.preempt_overdue = Some(group);
         }
+        st
     }
 
     /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads,
@@ -6239,6 +6248,10 @@ impl LiveEngine {
         }
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             let st = self.gv100_wait_group_off(group & 0xfff, None);
+            return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
+        }
+        if self.arch_mode.is_maxwell() {
+            let st = self.maxwell_wait_preempt(group & 0xfff, None);
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         let lost = core::cell::Cell::new(false);
@@ -9676,6 +9689,33 @@ fn runlist_wait_loop(
     Err(status::TIMEOUT)
 }
 
+/// Waits while `busy` reports the hardware busy: TIMEOUT (0x65) after `budget_us` on the clock,
+/// INVALID_STATE when `busy` cannot tell (`None`). Sleeps after the first millisecond, so the caller
+/// may hold mutexes only.
+fn wait_while(budget_us: u32, mut busy: impl FnMut() -> Option<bool>) -> NvStatus {
+    let start = crate::clock::LinuxClock.monotonic_ns();
+    loop {
+        match busy() {
+            None => return status::INVALID_STATE,
+            Some(false) => return status::OK,
+            Some(true) => {}
+        }
+        let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
+        if waited >= u64::from(budget_us) {
+            return status::TIMEOUT;
+        }
+        // SAFETY: both only delay the calling thread. It may sleep: the live engines are used
+        // under the RM node lock, a mutex, never in atomic context.
+        unsafe {
+            if waited < 1_000 {
+                nv_rs_os_busy_us(1);
+            } else {
+                nv_rs_os_schedule_tick();
+            }
+        }
+    }
+}
+
 #[inline]
 fn preempt_wait_loop(
     timeout_us: Option<u32>,
@@ -10909,6 +10949,11 @@ impl Engine for LiveEngine {
         if wait {
             if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
                 let st = self.gv100_wait_group_off(group & 0xfff, timeout_us);
+                self.flush_bus();
+                return st;
+            }
+            if self.arch_mode.is_maxwell() {
+                let st = self.maxwell_wait_preempt(group & 0xfff, timeout_us);
                 self.flush_bus();
                 return st;
             }
@@ -16247,6 +16292,57 @@ mod tests {
             let limit = u64::from(limit);
             assert!((limit..limit + 50_000).contains(&us), "{us}");
         }
+        pool.clear_and_free();
+    }
+
+    /// Maxwell stops compute only when the running grid has ended, so the first wait lasts up to
+    /// 4 s. A group that is still there then costs each further wait of its teardown 50 ms.
+    #[test]
+    fn maxwell_preempt_waits_for_a_long_grid_but_only_once_for_a_hung_one() {
+        let _host_time = HostTimeStopped::new();
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        pool.engines[0].arch_mode = EngineArchMode::Maxwell(ChipId::Gm107);
+        let pending = 0x0100_0000 | TSG_PREEMPT_PENDING;
+        let ends_in = |ms: u64| {
+            let end = crate::clock::LinuxClock.monotonic_ns() + ms * 1_000_000;
+            mock.with(|m| m.busy_until.insert(TSG_PREEMPT_REG, (end, pending)));
+        };
+        for checked in [false, true] {
+            let mut wait = |group: u32| {
+                waited_us(|| match checked {
+                    false => pool.preempt_group(TSG_GPU, group, true, None),
+                    true => pool.engines[0].preempt_group_checked(TSG_GPU, group),
+                })
+            };
+            ends_in(3_000);
+            let (st, us) = wait(6);
+            assert_eq!(st, status::OK);
+            assert!((2_900_000..3_100_000).contains(&us), "{us}");
+
+            ends_in(100_000);
+            let (st, us) = wait(6);
+            assert_eq!(st, status::TIMEOUT);
+            assert!((4_000_000..4_100_000).contains(&us), "{us}");
+            for _ in 0..12 {
+                let (st, us) = wait(6);
+                assert_eq!(st, status::TIMEOUT);
+                assert!((50_000..60_000).contains(&us), "{us}");
+            }
+            // Once the group is gone, its id starts again with the full limit.
+            ends_in(0);
+            assert_eq!(wait(6).0, status::OK);
+            ends_in(1_000);
+            assert_eq!(wait(6).0, status::OK);
+        }
+        // 0xa06c0105 with its own limit neither uses nor changes the shortened one.
+        ends_in(100_000);
+        let (st, us) = waited_us(|| pool.preempt_group(TSG_GPU, 6, true, Some(100)));
+        assert_eq!(st, status::TIMEOUT);
+        assert!(us < 50_000, "{us}");
+        assert_eq!(pool.engines[0].preempt_overdue, None);
         pool.clear_and_free();
     }
 
