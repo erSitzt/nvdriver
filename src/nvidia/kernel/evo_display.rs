@@ -2104,7 +2104,7 @@ pub(crate) struct EvoFreeResult {
 #[inline(never)]
 pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult {
     unsafe {
-        let mut owned = unregister_disp_object(h_client, h_object);
+        let mut owned = gpu_for_disp_object(h_client, h_object).is_some();
         let mut failed = false;
         let base = ptr::addr_of_mut!(EVO_SLOTS) as *mut EvoGpuSlot;
         let zero = [0u32; 2];
@@ -2179,6 +2179,9 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult 
                 }
             }
             s_idx += 1;
+        }
+        if !failed && unregister_disp_object(h_client, h_object) {
+            owned = true;
         }
         EvoFreeResult { owned, failed }
     }
