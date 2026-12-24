@@ -1610,6 +1610,11 @@ static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs)
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
 
+static bool kms_vblank_sem_active(struct nv_rs_kms_head_state *hs)
+{
+	return atomic_read(&hs->dev->vblank_sem_count) > 0 && READ_ONCE(hs->active);
+}
+
 /* A stale work item after disable or a mode change cannot signal an
  * early frame. Skip missed periods without firing a burst of callbacks
  * or accumulating the time spent waiting for the worker and KMS lock. */
@@ -1625,7 +1630,7 @@ static bool kms_virtual_tick(struct nv_rs_kms_head_state *hs)
 	now = ktime_get_ns();
 	due = hs->virtual_deadline_ns && now >= hs->virtual_deadline_ns;
 	if (due) {
-		if (atomic_read(&hs->vblank_enabled)) {
+		if (atomic_read(&hs->vblank_enabled) || kms_vblank_sem_active(hs)) {
 			div64_u64_rem(now - hs->virtual_deadline_ns,
 				      hs->virtual_period_ns, &late);
 			kms_virtual_arm_locked(hs, now + hs->virtual_period_ns - late);
@@ -1714,11 +1719,6 @@ static u64 kms_head_vblank_count(const struct nv_rs_kms_head_state *hs)
 #define NV_RS_KMS_VBLANK_SEM_UPDATE_COUNT 0u
 #define NV_RS_KMS_VBLANK_SEM_RELEASE      2u
 
-static bool kms_vblank_sem_active(struct nv_rs_kms_head_state *hs)
-{
-	return atomic_read(&hs->dev->vblank_sem_count) > 0 && READ_ONCE(hs->active);
-}
-
 /* Starts the vblank work of a head that has semaphore controls. It stops itself while the head
  * is inactive, and without a hardware vblank IRQ (virtual heads) nothing else restarts it.
  * Caller has published the head state or the control under nv_rs_kms_lock; vblank_work_lock
@@ -1796,7 +1796,8 @@ static enum hrtimer_restart kms_vblank_timer_cb(struct hrtimer *timer)
 
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	if ((atomic_read(&hs->vblank_enabled) ||
-	     atomic_read(&hs->vblank_waiters_count) > 0) &&
+	     atomic_read(&hs->vblank_waiters_count) > 0 ||
+	     kms_vblank_sem_active(hs)) &&
 	    !hs->vblank_closing && nv_rs_kms_wq) {
 		hs->vblank_work_pending = true;
 		mod_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);

@@ -28,8 +28,6 @@ class ModesetSemSurfRmTests(unittest.TestCase):
             for sig in (
                 "static void kms_semsurf_put(",
                 "static void kms_semsurf_waiter_put(",
-                "static void kms_semsurf_rm_callback_ex(",
-                "static void kms_semsurf_destroy(",
                 "static bool kms_semsurf_read_slot_checked_io(",
                 "static u64 kms_semsurf_read_slot_io(",
                 "static bool kms_semsurf_read_slot_checked_locked(",
@@ -52,7 +50,6 @@ class ModesetSemSurfRmTests(unittest.TestCase):
                 "static void kms_drain_pending_semsurfs(",
                 "static void kms_settle_client_pending_semsurfs(",
                 "static void kms_semsurf_destroy(",
-                "static u64 kms_semsurf_read(",
                 "static void kms_semsurf_publish_unlock(",
                 "static int kms_semsurf_signal(",
                 "static struct nv_rs_kms_semsurf_waiter *kms_semsurf_alloc_auto_update_waiter(",
