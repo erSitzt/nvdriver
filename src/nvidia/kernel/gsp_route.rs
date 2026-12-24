@@ -11077,6 +11077,14 @@ trait FastSemSurfMem {
         max_off: u64,
         val: u64,
     ) -> Result<(), u32> {
+        let max_sub = self
+            .read_u64(gpu, max_pages, max_off)
+            .map_err(map_fast_semsurf_status)?;
+        if val < max_sub && (max_sub - val) >= 0x1_0000_0000 {
+            return Err(map_fast_semsurf_status(
+                nv_rs_core::rmapi::status::INVALID_ARGUMENT,
+            ));
+        }
         let _ = atomic_raise_u64(gpu, max_pages, max_off, val, self)?;
         let mut buf = [0u8; 4];
         wr(&mut buf, 0, val as u32);

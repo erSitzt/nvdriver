@@ -1803,11 +1803,15 @@ pub mod pre_gsp_boot {
         Preempt,
     }
 
+    /// FECS CTXSW mailbox 0 (`NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX(0)`), distinct from the
+    /// Falcon mailbox 0 register (`NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0` = `0x0040_9040`).
+    pub const NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_REG_0: u32 = 0x0040_9800;
+
     /// Returns the MMIO write sequence to configure the FECS watchdog timeout (`method 0x21`).
     pub fn fecs_set_watchdog_timeout_mmio(timeout: u32) -> [MmioOp; 3] {
         [
             MmioOp::Write32 {
-                reg: NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0,
+                reg: NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_REG_0,
                 val: 0,
             },
             MmioOp::Write32 {
@@ -1835,7 +1839,7 @@ pub mod pre_gsp_boot {
                 val: u32::MAX,
             },
             MmioOp::Write32 {
-                reg: NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0,
+                reg: NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_REG_0,
                 val: 0,
             },
             MmioOp::Write32 {
@@ -3790,6 +3794,50 @@ mod tests {
                 mask: mmu_v1::MMU_CTRL_PRI_FIFO_EMPTY,
                 expect: mmu_v1::MMU_CTRL_PRI_FIFO_EMPTY,
             }
+        );
+    }
+
+    #[test]
+    fn fecs_watchdog_and_ctx_size_queries_clear_ctxsw_mailbox_0x409800() {
+        let wd = pre_gsp_boot::fecs_set_watchdog_timeout_mmio(0x3fff_ffff);
+        assert_eq!(
+            wd,
+            [
+                MmioOp::Write32 {
+                    reg: 0x0040_9800,
+                    val: 0,
+                },
+                MmioOp::Write32 {
+                    reg: pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_DATA,
+                    val: 0x3fff_ffff,
+                },
+                MmioOp::Write32 {
+                    reg: pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_PUSH,
+                    val: 0x21,
+                },
+            ]
+        );
+        let q = pre_gsp_boot::fecs_query_ctx_size_mmio(pre_gsp_boot::FecsCtxSizeQuery::Main);
+        assert_eq!(
+            q,
+            [
+                MmioOp::Write32 {
+                    reg: 0x0040_9840,
+                    val: u32::MAX,
+                },
+                MmioOp::Write32 {
+                    reg: 0x0040_9800,
+                    val: 0,
+                },
+                MmioOp::Write32 {
+                    reg: pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_DATA,
+                    val: 0,
+                },
+                MmioOp::Write32 {
+                    reg: pre_gsp_boot::NV_PGRAPH_PRI_FECS_METHOD_PUSH,
+                    val: pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE,
+                },
+            ]
         );
     }
 }

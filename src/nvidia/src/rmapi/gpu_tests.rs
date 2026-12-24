@@ -11510,6 +11510,64 @@ fn check_semsurf_busy_retry(monitored: bool) {
     assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(5));
     let _ = node.classes.poll_semsurf_waiters(None, &mut os, &mut fired);
     assert!(!node.classes.has_semsurf_waiters());
+
+    // Writing a 32-bit semaphore value `>= 2^32` below `maxSubmitted` cannot be
+    // represented by `(sem32, maxSubmitted)`: `OsMemory::semsurf_write_32` returns
+    // `INVALID_ARGUMENT` (mapped by `write_semsurf_value` to `INVALID_STATE`)
+    // without clobbering the stored value, while a value `< 2^32` below succeeds.
+    assert_eq!(
+        node.classes
+            .write_semsurf_value(&rec, 0, 0x2_0000_0000, &mut os),
+        Ok(())
+    );
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut os),
+        Ok(0x2_0000_0000)
+    );
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 1, &mut os),
+        Err(status::INVALID_STATE)
+    );
+    assert_eq!(
+        node.classes
+            .write_semsurf_value(&rec, 0, 0x1_0000_0000, &mut os),
+        Err(status::INVALID_STATE)
+    );
+    {
+        let sem_mem = node.classes.memory.find(0, rec.sem_pin).unwrap();
+        let crate::rmapi::memory::Backing::System { pages, .. } = sem_mem.backing else {
+            panic!("expected system backing");
+        };
+        assert_eq!(
+            os.semsurf_write_32(sem_mem.gpu, pages, 0, sem_mem.gpu, pages, 0x18, 1),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            os.semsurf_write_32(
+                sem_mem.gpu,
+                pages,
+                0,
+                sem_mem.gpu,
+                pages,
+                0x18,
+                0x1_0000_0000
+            ),
+            status::INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut os),
+        Ok(0x2_0000_0000)
+    );
+    assert_eq!(
+        node.classes
+            .write_semsurf_value(&rec, 0, 0x1_0000_0001, &mut os),
+        Ok(())
+    );
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut os),
+        Ok(0x1_0000_0001)
+    );
 }
 
 #[test]

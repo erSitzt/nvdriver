@@ -7031,35 +7031,40 @@ u32 nv_rs_rmapi_os_semsurf_write_32(u32 sem_gpu, u64 sem_token, u64 sem_off,
 
                 spin_lock_irqsave(&nv_rs_semsurf_io_lock, flags);
                 max_sub = READ_ONCE(*max_ptr);
-                updated_max = val > max_sub;
-                multi_epoch_jump = updated_max && (val - max_sub) >= (1ULL << 32);
-                if (multi_epoch_jump) {
-                    WRITE_ONCE(*sem_ptr, (u32)val);
-                    wmb();
-                    nv_rs_semsurf_atomic_raise_u64(max_ptr, val);
+                if (val < max_sub && (max_sub - val) >= (1ULL << 32)) {
+                    spin_unlock_irqrestore(&nv_rs_semsurf_io_lock, flags);
+                    rc = NV_RS_STATUS_INVALID_ARGUMENT;
                 } else {
-                    if (updated_max) {
-                        nv_rs_semsurf_atomic_raise_u64(max_ptr, val);
+                    updated_max = val > max_sub;
+                    multi_epoch_jump = updated_max && (val - max_sub) >= (1ULL << 32);
+                    if (multi_epoch_jump) {
+                        WRITE_ONCE(*sem_ptr, (u32)val);
                         wmb();
+                        nv_rs_semsurf_atomic_raise_u64(max_ptr, val);
+                    } else {
+                        if (updated_max) {
+                            nv_rs_semsurf_atomic_raise_u64(max_ptr, val);
+                            wmb();
+                        }
+                        WRITE_ONCE(*sem_ptr, (u32)val);
                     }
-                    WRITE_ONCE(*sem_ptr, (u32)val);
-                }
-                wmb();
-                spin_unlock_irqrestore(&nv_rs_semsurf_io_lock, flags);
+                    wmb();
+                    spin_unlock_irqrestore(&nv_rs_semsurf_io_lock, flags);
 
-                if (multi_epoch_jump) {
-                    /* Match CPU payload-before-epoch store ordering on bounced mappings. */
-                    nv_rs_dma_reg_for_each_alloc(sem_alloc, nv_rs_dma_sync_range_dev, &sem_sync);
-                    nv_rs_rmapi_sync_bounced_range_locked(sem_alloc, &sem_sync, true);
-                    nv_rs_dma_reg_for_each_alloc(max_alloc, nv_rs_dma_sync_range_dev, &max_sync);
-                    nv_rs_rmapi_sync_bounced_range_locked(max_alloc, &max_sync, true);
-                } else {
-                    if (updated_max) {
+                    if (multi_epoch_jump) {
+                        /* Match CPU payload-before-epoch store ordering on bounced mappings. */
+                        nv_rs_dma_reg_for_each_alloc(sem_alloc, nv_rs_dma_sync_range_dev, &sem_sync);
+                        nv_rs_rmapi_sync_bounced_range_locked(sem_alloc, &sem_sync, true);
                         nv_rs_dma_reg_for_each_alloc(max_alloc, nv_rs_dma_sync_range_dev, &max_sync);
                         nv_rs_rmapi_sync_bounced_range_locked(max_alloc, &max_sync, true);
+                    } else {
+                        if (updated_max) {
+                            nv_rs_dma_reg_for_each_alloc(max_alloc, nv_rs_dma_sync_range_dev, &max_sync);
+                            nv_rs_rmapi_sync_bounced_range_locked(max_alloc, &max_sync, true);
+                        }
+                        nv_rs_dma_reg_for_each_alloc(sem_alloc, nv_rs_dma_sync_range_dev, &sem_sync);
+                        nv_rs_rmapi_sync_bounced_range_locked(sem_alloc, &sem_sync, true);
                     }
-                    nv_rs_dma_reg_for_each_alloc(sem_alloc, nv_rs_dma_sync_range_dev, &sem_sync);
-                    nv_rs_rmapi_sync_bounced_range_locked(sem_alloc, &sem_sync, true);
                 }
             }
         }
