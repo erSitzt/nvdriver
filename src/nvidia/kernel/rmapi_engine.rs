@@ -557,6 +557,8 @@ struct LiveIrqContext {
     gpu_id: AtomicU32,
     runtime_gen: AtomicU64,
     is_maxwell: AtomicBool,
+    /// PBDMAs the Maxwell interrupt thread walks, at most 3.
+    maxwell_pbdmas: AtomicU32,
     armed: AtomicBool,
     pmc_lock: AtomicBool,
     rearm_failed: AtomicBool,
@@ -587,6 +589,7 @@ impl LiveIrqContext {
             gpu_id: AtomicU32::new(0),
             runtime_gen: AtomicU64::new(0),
             is_maxwell: AtomicBool::new(false),
+            maxwell_pbdmas: AtomicU32::new(3),
             armed: AtomicBool::new(false),
             pmc_lock: AtomicBool::new(false),
             rearm_failed: AtomicBool::new(false),
@@ -749,9 +752,7 @@ impl LiveIrqContext {
                 }
                 if (pmc & PMC_BIT_PFIFO) != 0 {
                     let mut pbdma_ok = true;
-                    let pbdmas = rd(&mut io, 0x204);
-                    let pbdmas = if is_pri_fault_word(pbdmas) { 3 } else { pbdmas.count_ones().min(3) };
-                    for p in 0..pbdmas {
+                    for p in 0..self.maxwell_pbdmas.load(Ordering::Acquire) {
                         let base = 0x4_0000 + p * 0x2000;
                         let idx = p as usize;
                         let _fault_guard = self.lock_mmu_fault();
@@ -1822,8 +1823,14 @@ const TSG_PREEMPT_REG: u64 = 0x2634;
 /// the total has to stay under the hardware's context-switch timeout (0x2a0c, 4.19 s).
 const PREEMPT_LIMIT_US: u32 = 100_000;
 const RUNLIST_PREEMPT_REG: u64 = 0x2638;
-/// Polls of one microsecond plus one register read each.
-const MAXWELL_PREEMPT_POLLS: u32 = 3_000_000;
+/// Default Maxwell group preempt limit, stock's 4 s (stock divergence SD-110). A Tesla M10 stops
+/// compute only when the running grid has ended, and a teardown releases the group's memory next.
+const MAXWELL_PREEMPT_LIMIT_US: u32 = 4_000_000;
+/// Limit for a group that has already used up [`MAXWELL_PREEMPT_LIMIT_US`]: a teardown waits about
+/// a dozen times for the same group, under the RM node lock.
+const MAXWELL_PREEMPT_RETRY_US: u32 = 50_000;
+/// `TSG_PREEMPT_REG` bit 20: the preempt is still pending.
+const TSG_PREEMPT_PENDING: u32 = 1 << 20;
 const MAX_RUNLISTS: usize = 16;
 const RUNLIST_BYTES: u64 = 0x2_0000;
 /// Headroom reserved above `vram_floor` for explicit-PDB page-table allocations so they
@@ -2535,6 +2542,8 @@ pub struct LiveEngine {
     /// `true` once CE topology reprogramming touches hardware until reset release and
     /// scheduling restoration are both confirmed; blocks publishing `CeState::Loaded`.
     pub ce_topo_hw_dirty: bool,
+    /// Maxwell: the group whose preempt used up the whole limit. Its next waits are short.
+    preempt_overdue: Option<u32>,
     /// Bitmask of client/UVM/GR runlists preempted for a CE topology switch whose post-switch
     /// resubmission has not yet been confirmed.
     pub ce_topo_resubmit_mask: u32,
@@ -2857,6 +2866,7 @@ impl LiveEngine {
             ce_pce2lce_key: u64::MAX,
             ce_topo_switch_pending: false,
             ce_topo_hw_dirty: false,
+            preempt_overdue: None,
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
             ce_topo_async_sched_restore_mask: 0,
@@ -3317,6 +3327,10 @@ impl LiveEngine {
         if self.has_retained_irq() {
             return Err(-16);
         }
+        irq_ctx.maxwell_pbdmas.store(
+            self.arch_mode.fixed_pbdma_count().unwrap_or(3).min(3),
+            Ordering::Release,
+        );
         irq_ctx.is_maxwell.store(true, Ordering::Release);
         irq_ctx.rearm_failed.store(false, Ordering::Release);
         irq_ctx.pgraph_fifo_enable_pending.store(false, Ordering::Release);
@@ -3328,12 +3342,7 @@ impl LiveEngine {
             // Clear pending PFIFO/PBDMA/PGRAPH state and enable only PBDMA SW_METHOD + PGRAPH.
             self.pci_write32_checked(0x2100, u32::MAX)?;
             self.pci_write32_checked(0x2140, 0x3000_0100)?; // NV_PFIFO_INTR_EN_0: PBDMA_INTR | MMU_FAULT | SCHED_ERROR
-            // `0x204` is the mask of present PBDMAs: 0x3 on GM107, 0x7 on GM200.
-            let pbdmas = self.pci_read32_checked(0x204)?;
-            if is_pri_fault_word(pbdmas) {
-                return Err(status::INVALID_STATE);
-            }
-            for p in 0..u64::from(pbdmas.count_ones().min(3)) {
+            for p in 0..u64::from(self.arch_mode.fixed_pbdma_count().unwrap_or(3).min(3)) {
                 let base = 0x4_0000 + p * 0x2000;
                 // `_nv027979rm`: clear PBDMA INTR_STALL bit 11 (`ACQUIRE`) before arming.
                 let stall = self.pci_read32_checked(base + 0x13c)?;
@@ -10197,30 +10206,28 @@ impl LiveEngine {
     /// Waits until `group` is off the GPU ([`nv_rs_core::fifo::preempt::gv100_group_on_gpu`]):
     /// TIMEOUT (0x65) after `timeout_us`, by default [`PREEMPT_LIMIT_US`], on the clock;
     /// INVALID_STATE when a status word cannot be read. Its channels must be disabled, or the host
-    /// may load it again. Sleeps after the first millisecond (the callers hold mutexes only).
+    /// may load it again.
     fn gv100_wait_group_off(&self, group: u32, timeout_us: Option<u32>) -> NvStatus {
-        let start = crate::clock::LinuxClock.monotonic_ns();
-        let budget = u64::from(timeout_us.unwrap_or(PREEMPT_LIMIT_US));
-        loop {
-            match nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg)) {
-                None => return status::INVALID_STATE,
-                Some(false) => return status::OK,
-                Some(true) => {}
-            }
-            let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
-            if waited >= budget {
-                return NvStatus(0x65);
-            }
-            // SAFETY: both only delay the calling thread. It may sleep: the live engines are used
-            // under the RM node lock, a mutex, never in atomic context.
-            unsafe {
-                if waited < 1_000 {
-                    nv_rs_os_busy_us(1);
-                } else {
-                    nv_rs_os_schedule_tick();
-                }
-            }
+        wait_while(timeout_us.unwrap_or(PREEMPT_LIMIT_US), || {
+            nv_rs_core::fifo::preempt::gv100_group_on_gpu(group, |reg| self.read_pri_register(reg))
+        })
+    }
+
+    /// Waits until the preempt of `group` written to `TSG_PREEMPT` is done: TIMEOUT (0x65) after
+    /// `timeout_us`, by default [`MAXWELL_PREEMPT_LIMIT_US`]; INVALID_STATE when the register
+    /// cannot be read.
+    fn maxwell_wait_preempt(&mut self, group: u32, timeout_us: Option<u32>) -> NvStatus {
+        let overdue = self.preempt_overdue == Some(group);
+        let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
+        let st = wait_while(timeout_us.unwrap_or(default), || {
+            self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
+        });
+        if st == status::OK && overdue {
+            self.preempt_overdue = None;
+        } else if st == status::TIMEOUT && timeout_us.is_none() {
+            self.preempt_overdue = Some(group);
         }
+        st
     }
 
     /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads,
@@ -10243,9 +10250,13 @@ impl LiveEngine {
             let st = self.gv100_wait_group_off(group & 0xfff, None);
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
+        if self.arch_mode.is_maxwell() {
+            let st = self.maxwell_wait_preempt(group & 0xfff, None);
+            return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
+        }
         let lost = core::cell::Cell::new(false);
         let st = preempt_wait_loop(
-            self.arch_mode.is_maxwell().then_some(MAXWELL_PREEMPT_POLLS),
+            None,
             || {
                 self.read_pri_register(TSG_PREEMPT_REG as u32)
                     .unwrap_or_else(|| {
@@ -10549,7 +10560,6 @@ impl LiveEngine {
                     pbdma_ok = false;
                     0
                 }
-                Ok(config) if self.arch_mode.is_maxwell() => config.count_ones(),
                 Ok(config) => (config & 0xff).min(nv_rs_core::fifo::init::MAX_PBDMAS),
             },
         };
@@ -15045,6 +15055,33 @@ fn runlist_wait_loop(
     Err(status::TIMEOUT)
 }
 
+/// Waits while `busy` reports the hardware busy: TIMEOUT (0x65) after `budget_us` on the clock,
+/// INVALID_STATE when `busy` cannot tell (`None`). Sleeps after the first millisecond, so the caller
+/// may hold mutexes only.
+fn wait_while(budget_us: u32, mut busy: impl FnMut() -> Option<bool>) -> NvStatus {
+    let start = crate::clock::LinuxClock.monotonic_ns();
+    loop {
+        match busy() {
+            None => return status::INVALID_STATE,
+            Some(false) => return status::OK,
+            Some(true) => {}
+        }
+        let waited = crate::clock::LinuxClock.monotonic_ns().saturating_sub(start) / 1_000;
+        if waited >= u64::from(budget_us) {
+            return status::TIMEOUT;
+        }
+        // SAFETY: both only delay the calling thread. It may sleep: the live engines are used
+        // under the RM node lock, a mutex, never in atomic context.
+        unsafe {
+            if waited < 1_000 {
+                nv_rs_os_busy_us(1);
+            } else {
+                nv_rs_os_schedule_tick();
+            }
+        }
+    }
+}
+
 #[inline]
 fn preempt_wait_loop(
     timeout_us: Option<u32>,
@@ -16896,10 +16933,13 @@ impl Engine for LiveEngine {
                 };
             }
             use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
-            // Maxwell stops compute at wait-for-idle only: the running grid has to end first.
-            // The caller releases the group's memory next.
-            let timeout_us = timeout_us
-                .or_else(|| self.arch_mode.is_maxwell().then_some(MAXWELL_PREEMPT_POLLS));
+            if self.arch_mode.is_maxwell() {
+                let st = self.maxwell_wait_preempt(group & 0xfff, timeout_us);
+                if st != status::OK {
+                    return st;
+                }
+                return self.flush_bus_checked().err().unwrap_or(status::OK);
+            }
             let st = preempt_wait_loop(
                 timeout_us,
                 || match self.pci_read32_checked(TSG_PREEMPT_REG) {
