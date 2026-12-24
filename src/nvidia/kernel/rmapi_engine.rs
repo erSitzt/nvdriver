@@ -1713,9 +1713,8 @@ pub struct LiveEngine {
     /// `true` once CE topology reprogramming touches hardware until reset release and
     /// scheduling restoration are both confirmed; blocks publishing `CeState::Loaded`.
     pub ce_topo_hw_dirty: bool,
-    /// Maxwell: the groups whose last default wait ran out ([`MAXWELL_PREEMPT_RETRY_US`]). One leaves the list when it
-    /// is seen gone or its id is released ([`Engine::method_buffers_free`]).
-    preempt_overdue: KernelVec<u32>,
+    /// One bit per 12-bit TSG id: remembering a timeout must not allocate during teardown.
+    preempt_overdue: [u8; 4096 / 8],
     /// Bitmask of client/UVM/GR runlists preempted for a CE topology switch whose post-switch
     /// resubmission has not yet been confirmed.
     pub ce_topo_resubmit_mask: u32,
@@ -1973,7 +1972,7 @@ impl LiveEngine {
             ce_pce2lce_key: u64::MAX,
             ce_topo_switch_pending: false,
             ce_topo_hw_dirty: false,
-            preempt_overdue: KernelVec::new(),
+            preempt_overdue: [0; 4096 / 8],
             ce_topo_resubmit_mask: 0,
             ce_topo_gr0_sched_restore: None,
             ce_topo_async_sched_restore_mask: 0,
@@ -6220,26 +6219,22 @@ impl LiveEngine {
     /// `timeout_us`, by default [`MAXWELL_PREEMPT_LIMIT_US`]; INVALID_STATE when the register
     /// cannot be read.
     fn maxwell_wait_preempt(&mut self, group: u32, timeout_us: Option<u32>) -> NvStatus {
-        let overdue = self.preempt_overdue.iter().any(|&g| g == group);
+        let (byte, bit) = Self::preempt_bit(group);
+        let overdue = self.preempt_overdue[byte] & bit != 0;
         let default = if overdue { MAXWELL_PREEMPT_RETRY_US } else { MAXWELL_PREEMPT_LIMIT_US };
         let st = wait_while(timeout_us.unwrap_or(default), || {
             self.read_pri_register(TSG_PREEMPT_REG as u32).map(|word| word & TSG_PREEMPT_PENDING != 0)
         });
-        if st == status::OK && overdue {
-            self.forget_overdue_preempt(group);
-        } else if st == status::TIMEOUT && timeout_us.is_none() && !overdue {
-            // Without memory for the entry the next wait is a long one again.
-            let _ = self.preempt_overdue.push(group);
+        if st == status::OK {
+            self.preempt_overdue[byte] &= !bit;
+        } else if st == status::TIMEOUT && timeout_us.is_none() {
+            self.preempt_overdue[byte] |= bit;
         }
         st
     }
 
-    fn forget_overdue_preempt(&mut self, group: u32) {
-        let groups = self.preempt_overdue.as_mut_slice();
-        if let Some(i) = groups.iter().position(|&g| g == group) {
-            groups[i] = groups[groups.len() - 1];
-            let _ = self.preempt_overdue.pop();
-        }
+    fn preempt_bit(group: u32) -> (usize, u8) {
+        (((group & 0xfff) / 8) as usize, 1 << (group % 8))
     }
 
     /// [`Engine::preempt_group`] with a checked `TSG_PREEMPT` write, polled with checked reads,
@@ -6263,7 +6258,7 @@ impl LiveEngine {
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         if self.arch_mode.is_maxwell() {
-            let st = self.maxwell_wait_preempt(group & 0xfff, None);
+            let st = self.maxwell_wait_preempt(group, None);
             return if self.flush_bus_checked().is_ok() { st } else { status::INVALID_STATE };
         }
         let lost = core::cell::Cell::new(false);
@@ -8809,7 +8804,7 @@ impl LiveEngine {
         self.method_buf_bytes = 0x1000;
         self.method_bufs.clear_and_free();
         self.raw_method_bufs.clear_and_free();
-        self.preempt_overdue.clear_and_free();
+        nv_rs_core::le::idx::zero(&mut self.preempt_overdue);
         self.num_channels = profile.max_channels;
         let (cursor, floor, _video_last) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
         self.vram_floor = floor;
@@ -10467,7 +10462,8 @@ impl Engine for LiveEngine {
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
         // The id can go to a new group.
-        self.forget_overdue_preempt(group & 0xfff);
+        let (byte, bit) = Self::preempt_bit(group);
+        self.preempt_overdue[byte] &= !bit;
         for slot in self.tsg_gr_ctxs.iter_mut() {
             if slot.active && slot.group_id == group {
                 slot.active = false;
@@ -10972,7 +10968,7 @@ impl Engine for LiveEngine {
                 return st;
             }
             if self.arch_mode.is_maxwell() {
-                let st = self.maxwell_wait_preempt(group & 0xfff, timeout_us);
+                let st = self.maxwell_wait_preempt(group, timeout_us);
                 self.flush_bus();
                 return st;
             }
@@ -16357,9 +16353,9 @@ mod tests {
             ends_in(1_000);
             assert_eq!(wait(6).0, status::OK);
 
-            // Two hung groups use the limit once each, and an id that is released starts again.
+            // Adjacent bits and the last id each get one long wait; high bits are not in the id.
             ends_in(100_000);
-            for (group, long) in [(6, true), (7, true), (6, false), (7, false)] {
+            for (group, long) in [(6, true), (7, true), (0xfff, true), (6, false), (7, false), (0x1fff, false)] {
                 assert_eq!(wait(group).1 >= 4_000_000, long, "{group}");
             }
             pool.engines[0].method_buffers_free(TSG_GPU, 6);
@@ -16367,7 +16363,7 @@ mod tests {
                 let us = waited_us(|| pool.preempt_group(TSG_GPU, group, true, None)).1;
                 assert_eq!(us >= 4_000_000, long, "{group}");
             }
-            for group in [6, 7] {
+            for group in [6, 7, 0xfff] {
                 pool.engines[0].method_buffers_free(TSG_GPU, group);
             }
         }
@@ -16376,7 +16372,7 @@ mod tests {
         let (st, us) = waited_us(|| pool.preempt_group(TSG_GPU, 6, true, Some(100)));
         assert_eq!(st, status::TIMEOUT);
         assert!(us < 50_000, "{us}");
-        assert_eq!(pool.engines[0].preempt_overdue.len(), 0);
+        assert!(pool.engines[0].preempt_overdue.iter().all(|&b| b == 0));
         pool.clear_and_free();
     }
 
