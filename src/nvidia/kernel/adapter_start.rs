@@ -2686,6 +2686,129 @@ fn poll_legacy_ina3221(
     }
 }
 
+/// Decoded GM107 GR netlist (`0x1147e08`, `_nv032796rm`) held in heap storage so
+/// `boot_maxwell_pascal_pre_gsp_inner` keeps its stack frame small.
+struct Gm107NetlistStorage {
+    storage: nvdec_bringup::Storage,
+    bytes: usize,
+}
+
+impl Gm107NetlistStorage {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `self.storage` is exclusively owned, valid for `GM107_GR_NETLIST_MAX_BYTES`,
+        // and `self.bytes <= GM107_GR_NETLIST_MAX_BYTES` bytes were initialized by `unpack`.
+        unsafe {
+            core::slice::from_raw_parts(self.storage.pointer.cast::<u8>().as_ptr(), self.bytes)
+        }
+    }
+}
+
+/// Decodes GM107's GR netlist (`0x1147e08`) from `gm20x.fw` in sleepable context before BAR0
+/// is locked. Returns `None` if `gm20x.fw` is absent or predates `0x1147e08`, keeping older
+/// firmware packs non-breaking.
+#[inline(never)]
+fn prepare_gm107_netlist(
+    firmware: &Result<LoadedPack, firmware_pack::Error>,
+) -> Option<Gm107NetlistStorage> {
+    use nv_rs_core::gpu::{firmware_unpack, legacy_hal::pre_gsp_boot};
+
+    let pack = firmware.as_ref().ok()?.pack().ok()?;
+    let record = pack.descriptor(pre_gsp_boot::GM107_GR_NETLIST_DESCRIPTOR)?;
+    let bytes = record.header.decoded_size as usize;
+    if bytes == 0 || bytes > pre_gsp_boot::GM107_GR_NETLIST_MAX_BYTES {
+        return None;
+    }
+    let storage = nvdec_bringup::Storage::zeroed(pre_gsp_boot::GM107_GR_NETLIST_MAX_BYTES)?;
+    let workspace =
+        nvdec_bringup::Storage::zeroed(core::mem::size_of::<firmware_unpack::Workspace>())
+            .filter(|w| w.aligned_for::<firmware_unpack::Workspace>())?;
+    // SAFETY: `storage` and `workspace` are freshly zeroed, exclusively owned, and aligned
+    // (`bytes <= GM107_GR_NETLIST_MAX_BYTES`; `workspace` checked via `aligned_for`).
+    let (output, work) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(), bytes),
+            &mut *workspace
+                .pointer
+                .cast::<firmware_unpack::Workspace>()
+                .as_ptr(),
+        )
+    };
+    firmware_unpack::unpack(
+        record.header,
+        record.stored,
+        output,
+        work,
+        firmware_unpack::Limits {
+            max_output: bytes,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .ok()?;
+    pre_gsp_boot::extract_gm107_fecs_images(output).ok()?;
+    drop(workspace);
+    Some(Gm107NetlistStorage { storage, bytes })
+}
+
+#[inline(never)]
+fn boot_gm107_netlist_fecs(
+    guard: &mut LockedGpuRegisters,
+    netlist: &Gm107NetlistStorage,
+) -> Result<Option<u64>, i32> {
+    use nv_rs_core::gpu::legacy_hal::{
+        chip::ChipId,
+        pre_gsp_boot::{self, Gm107FecsError},
+    };
+
+    let Ok(images) = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()) else {
+        return Ok(None);
+    };
+    let result = pre_gsp_boot::boot_gm107_fecs_gpccs(
+        ChipId::Gm107,
+        &images,
+        &mut McRegisters(guard),
+        &mut |us| {
+            // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
+            unsafe { nv_rs_os_busy_us(us) }
+        },
+    );
+    pre_gsp_boot::gm107_netlist_step4_outcome(result).map_err(|err| match err {
+        Gm107FecsError::ScrubTimeout
+        | Gm107FecsError::ReadyTimeout
+        | Gm107FecsError::QueryTimeout => -110,
+        Gm107FecsError::Register(st) => status_errno(st),
+        Gm107FecsError::BusLost | Gm107FecsError::ResetFailed | Gm107FecsError::VerifyMismatch => {
+            -5
+        }
+        Gm107FecsError::UnsupportedChip
+        | Gm107FecsError::NetlistInvalid
+        | Gm107FecsError::InvalidSize => -22,
+    })
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn unload_gm107_netlist_fecs(lease: &GpuLease) -> Result<(), i32> {
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, pre_gsp_boot};
+
+    // SAFETY: Caller holds the runtime stop or activation-failure path with no active
+    // register lock guard on this lease.
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let ok = pre_gsp_boot::unload_gm107_fecs_gpccs(
+        ChipId::Gm107,
+        &mut McRegisters(&mut guard),
+        &mut |us| {
+            // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
+            unsafe { nv_rs_os_busy_us(us) }
+        },
+    );
+    if ok {
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -2760,6 +2883,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
     }
+    let gm107_netlist = if runtime && profile.id == ChipId::Gm107 {
+        prepare_gm107_netlist(&legacy_fw)
+    } else {
+        None
+    };
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
@@ -2914,7 +3042,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
-    let init_res: Result<u64, i32> = (|| {
+    let init_res: Result<(u64, bool), i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
         // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti, the Quadro
@@ -2980,17 +3108,28 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
 
-        // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        let main_ctx_size =
-            pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?;
+        // 4. GM107 non-secure FECS/GPCCS netlist boot (`0x1147e08` in `gm20x.fw`, `_nv032796rm`)
+        //    or FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
+        //    If netlist boot fails and cleanup confirms a quiescent GR state, fall through
+        //    to the size discovery below so init is no worse than master.
+        let netlist_ctx_size = if let Some(netlist) = gm107_netlist.as_ref() {
+            boot_gm107_netlist_fecs(&mut guard, netlist)?
+        } else {
+            None
+        };
+        let main_ctx_size = if let Some(sz) = netlist_ctx_size {
+            sz
+        } else {
+            pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?
+        };
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
         }
-        Ok(main_ctx_size)
+        Ok((main_ctx_size, netlist_ctx_size.is_some()))
     })();
-    let main_ctx_size = match init_res {
-        Ok(sz) => sz,
+    let (main_ctx_size, gm107_netlist_booted) = match init_res {
+        Ok(pair) => pair,
         Err(err) => {
             if let Some(base) = lease.gp100_hbm_baseline() {
                 if restore_gp100_hbm_baseline(pci, &mut guard, base) {
@@ -3023,13 +3162,18 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(
+            if let Err(err) = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
-            )?;
+            ) {
+                if gm107_netlist_booted {
+                    let _ = unload_gm107_netlist_fecs(lease);
+                }
+                return Err(err);
+            }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let init_power_mw = match legacy_ina3221 {
                 None => {
@@ -3136,6 +3280,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
+            if gm107_netlist_booted {
+                if let Err(err) = unload_gm107_netlist_fecs(lease) {
+                    restore_err = restore_err.or(Some(err));
+                }
+            }
             return restore_err.or(park_err).map_or(retired, Err);
         }
     }
