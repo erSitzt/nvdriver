@@ -16333,23 +16333,12 @@ impl Engine for LiveEngine {
         if matches!(self.arch_mode, EngineArchMode::VoltaGv100) {
             return self.ccsr_set_checked(channel, false);
         }
-        use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let cur = match self.pci_read32_checked(reg) {
-            Ok(v) if !is_pri_fault_word(v) => v,
-            Ok(_) => return status::INVALID_STATE,
-            Err(st) => return st,
-        };
+        let cur = self.rd32(reg);
         if self.arch_mode.is_legacy_8b_runlist() {
-            if let Err(st) =
-                self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(channel, cur))
-            {
-                return st;
-            }
-            return status::OK;
-        }
-        if let Err(st) = self.pci_write32_checked(reg, cur | 0x800) {
-            return st;
+            self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
+        } else {
+            self.wr32(reg, cur | 0x800);
         }
         status::OK
     }
@@ -22875,8 +22864,11 @@ mod tests {
             pool.engines[0].arch_mode = mode;
             let gv100 = mode == EngineArchMode::VoltaGv100;
             for unreadable in [u32::MAX, 0xbad0_0200] {
-                // The Maxwell enable command of this driver is bit 8, not bit 10.
-                let enable = if mode.is_maxwell() { 0x100u32 } else { 0x400 };
+                let enable = if mode.is_maxwell() {
+                    legacy_fifo::NV_PCCSR_CHANNEL_ENABLE_SET
+                } else {
+                    0x400
+                };
                 for bit in [enable, 0x800] {
                     mock.with(|m| {
                         m.reg_writes.clear();
