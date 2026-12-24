@@ -10301,9 +10301,7 @@ impl LiveEngine {
         let mut preempted = self.preempt_group_checked(gpu, group);
         // nvidia-uvm drops the mappings of the channel after this call, so a grid that did not end
         // has to leave the engine here. `0x2640`: the group on the graphics engine.
-        if preempted == status::TIMEOUT
-            && self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107)
-        {
+        if preempted == status::TIMEOUT && self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107) {
             let resident = self.rd32(0x2640) & 0x1fff == 0x1000 | (group & 0xfff);
             if self.rc_reset_gm107_gr(false, Some(&|_| resident)) {
                 preempted = self.preempt_group_checked(gpu, group);
@@ -12254,47 +12252,51 @@ impl LiveEngine {
         cleared
     }
 
-    /// GM107: takes a group whose preempt ran out off the graphics engine. Its memory is still
-    /// mapped here. Order of nouveau's `nvkm_runl_rc`: runlist held, engine fault, engine reset,
-    /// fault block of the runlist (`0x262c`) cleared, runlist released.
+    /// GM107: takes a group whose preempt ran out off the graphics engine, while its memory is
+    /// still mapped. `true` once the preempt is done. The order is that of nouveau's
+    /// `nvkm_runl_rc`: hold the runlist, fault the engine, reset it, clear the fault block of the
+    /// runlist (`0x262c`), release the runlist. The block outlives an engine reset and the module.
     #[inline(never)]
     fn rc_reset_gm107_gr(
         &mut self,
         sole: bool,
         is_faulting_context: Option<&dyn Fn(u64) -> bool>,
     ) -> bool {
-        let pci = self.pci;
-        // SAFETY: `pci` is the live device of this engine; the notes only log.
-        let note = |code: u32, value: u32| unsafe { nv_rs_bringup_note(pci, code, value) };
+        const ERR_EBUSY: i32 = -16;
+        const ERR_EINPROGRESS: i32 = -115;
         let Some(orig_disabled) = self.pause_runlist_for_rc(0) else {
             return false;
         };
-        let ctx = self.rd32(0x40_9b00);
-        let pending = self.rd32(TSG_PREEMPT_REG) & TSG_PREEMPT_PENDING != 0;
-        note(0x4d31_0907, ctx);
         let faulting = |inst| is_faulting_context.is_some_and(|f| f(inst));
-        if !pending
-            || !nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(sole, ctx, pending, faulting)
+        let intr_en = self.rd32(0x2140);
+        if intr_en == u32::MAX
+            || self.rd32(TSG_PREEMPT_REG) & TSG_PREEMPT_PENDING == 0
+            || !nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(
+                sole,
+                self.rd32(0x40_9b00),
+                true,
+                faulting,
+            )
         {
             let _ = self.restore_runlist_after_rc(0, orig_disabled);
             return false;
         }
-        let intr_en = self.rd32(0x2140);
         self.wr32(0x2140, intr_en & 0xefff_ffff);
         self.rc_trigger_engine_mmu_fault(0x2a30, &faulting);
-        // SAFETY: the runtime worker of this device does the reset; it does not take the RM lock.
-        let rc = unsafe { nv_rs_runtime_request_gr_reset(pci) };
-        note(0x4d31_0908, rc as u32);
+        // SAFETY: `pci` is the live device of this engine. Its runtime thread does the reset and
+        // does not take the RM node lock held here.
+        let rc = unsafe { nv_rs_runtime_request_gr_reset(self.pci) };
         self.wr32(0x2a30, 0);
         self.wr32(0x262c, 1);
-        let _ = self.clear_pfifo_pbdma_intrs_inner(true, false);
+        self.clear_pfifo_pbdma_intrs();
         self.wr32(0x2140, intr_en);
         let bus_ok = self.flush_bus_checked().is_ok();
+        if rc == ERR_EBUSY || rc == ERR_EINPROGRESS || is_gr_reset_in_flight(self.pci) {
+            self.defer_sched_restore_after_gr_reset();
+            return false;
+        }
         let restored = self.restore_runlist_after_rc(0, orig_disabled);
-        let preempt = self.rd32(TSG_PREEMPT_REG);
-        note(0x4d31_0909, preempt);
-        note(0x4d31_090a, self.rd32(0x262c));
-        rc == 0 && bus_ok && restored && preempt & TSG_PREEMPT_PENDING == 0
+        rc == 0 && bus_ok && restored && self.rd32(TSG_PREEMPT_REG) & TSG_PREEMPT_PENDING == 0
     }
 
     /// Submits `dwords` already encoded in `SCRUB_PB_SCRATCH` to the internal GV100 CE channel,
