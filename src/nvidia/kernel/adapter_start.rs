@@ -3900,9 +3900,10 @@ fn gm200_boot_acr_and_fecs(
         // `_nv033527rm` + `_nv032220rm` + `_nv032224rm`: FECS watchdog timeout (`0x409500 = data`,
         // `0x409504 = method 0x21`, no wait), Maxwell host interrupt enable (`0x409c24 = 0xe0000`),
         // and PGRAPH FE/MEMFMT/MME/SKED/DS/PD/SCC HWW ESR enables.
-        guard.write(0x40_9800, 0)?;
-        guard.write(0x40_9500, 0x3fff_ffff)?;
-        guard.write(0x40_9504, 0x21)?;
+        let _ = exec_legacy_mmio_ops(
+            guard,
+            &pre_gsp_boot::fecs_set_watchdog_timeout_mmio(0x3fff_ffff),
+        )?;
         guard.write(0x40_9c24, 0x000e_0000)?;
         guard.write(0x40_4000, 0xc000_0000)?;
         guard.write(0x40_4600, 0xc000_0000)?;
@@ -4004,11 +4005,10 @@ fn gm200_boot_acr_and_fecs(
     // 8. Query real GR context buffer sizes via FECS methods:
     //    `0x10` (MAIN), `0x16` (ZCULL), `0x25` (PM), `0x1a` (PREEMPT)
     //    (`0x409500` = data, `0x409504` = method push, polling mailbox 0 != 0).
-    let query_fecs_size = |guard: &mut LockedGpuRegisters, method: u32| -> Result<u64, i32> {
-        guard.write(0x40_9840, u32::MAX)?;
-        guard.write(0x40_9800, 0)?;
-        guard.write(0x40_9500, 0)?;
-        guard.write(0x40_9504, method)?;
+    let query_fecs_size = |guard: &mut LockedGpuRegisters,
+                           query: pre_gsp_boot::FecsCtxSizeQuery|
+     -> Result<u64, i32> {
+        let _ = exec_legacy_mmio_ops(guard, &pre_gsp_boot::fecs_query_ctx_size_mmio(query))?;
         for _ in 0..50_000 {
             let v = guard.read(0x40_9800)?;
             if v != 0 {
@@ -4021,14 +4021,15 @@ fn gm200_boot_acr_and_fecs(
         }
         Err(-110)
     };
-    let main_size = query_fecs_size(guard, pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE)?;
-    scratch.zcull_ctx_size = query_fecs_size(guard, 0x16)?;
+    let main_size = query_fecs_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Main)?;
+    scratch.zcull_ctx_size = query_fecs_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Zcull)?;
     // Optional PM/PREEMPT queries: stop after an unconfirmed timeout so a late reply to `0x25`
     // cannot be misread as the reply to `0x1a`.
-    match query_fecs_size(guard, 0x25) {
+    match query_fecs_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Pm) {
         Ok(pm_sz) => {
             scratch.pm_ctx_size = pm_sz;
-            scratch.preempt_ctx_size = query_fecs_size(guard, 0x1a).unwrap_or(0);
+            scratch.preempt_ctx_size =
+                query_fecs_size(guard, pre_gsp_boot::FecsCtxSizeQuery::Preempt).unwrap_or(0);
         }
         Err(_) => {
             scratch.pm_ctx_size = 0;
@@ -4910,29 +4911,31 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
 
         // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        // Poll `MAILBOX(0)` until non-zero (bounded 1 ms) before concluding FECS returned
-        // no size; pass 0 when absent so `activate_legacy` uses its internal `0x18_0000`
-        // allocation fallback without marking bit 0 of `gr_ctx_measured_mask`.
-        let fecs_ops =
-            pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_DISCOVER_IMAGE_SIZE, 0);
-        let mut fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops)?;
-        if fecs_size == 0 {
-            for _ in 0..1000u32 {
-                unsafe { nv_rs_os_busy_us(1) };
-                fecs_size = exec_legacy_mmio_ops(&mut guard, &fecs_ops[3..4])?;
-                if fecs_size != 0 {
-                    break;
+        // Route through `discover_fecs_ctx_size` (which never pushes `FECS_METHOD_HALT_PIPELINE`
+        // per #1918), polling `MAILBOX(0)` for up to 1 ms if the immediate read returns 0, and
+        // passing 0 to `activate_legacy` when FECS returns no plausible size so bit 0 of
+        // `gr_ctx_measured_mask` is not marked for the `0x18_0000` fallback.
+        let mut fecs_measured = false;
+        let discovered = pre_gsp_boot::discover_fecs_ctx_size(|ops| {
+            let mut sz = exec_legacy_mmio_ops(&mut guard, ops)?;
+            if sz == 0 {
+                for _ in 0..1000u32 {
+                    unsafe { nv_rs_os_busy_us(1) };
+                    sz = exec_legacy_mmio_ops(&mut guard, &ops[3..4])?;
+                    if sz != 0 {
+                        break;
+                    }
                 }
             }
-        }
-        let main_ctx_size = if fecs_size >= 0x1000
-            && (fecs_size & 3) == 0
-            && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(fecs_size)
-        {
-            u64::from(fecs_size)
-        } else {
-            0
-        };
+            if sz >= 0x1000
+                && (sz & 3) == 0
+                && !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(sz)
+            {
+                fecs_measured = true;
+            }
+            Ok(sz)
+        })?;
+        let main_ctx_size = if fecs_measured { discovered } else { 0 };
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);

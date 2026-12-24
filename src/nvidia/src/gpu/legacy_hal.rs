@@ -1794,6 +1794,61 @@ pub mod pre_gsp_boot {
         ]
     }
 
+    /// Typed FECS context-buffer size queries (excludes `FECS_METHOD_HALT_PIPELINE` `0x04`).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FecsCtxSizeQuery {
+        Main,
+        Zcull,
+        Pm,
+        Preempt,
+    }
+
+    /// Returns the MMIO write sequence to configure the FECS watchdog timeout (`method 0x21`).
+    pub fn fecs_set_watchdog_timeout_mmio(timeout: u32) -> [MmioOp; 3] {
+        [
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0,
+                val: 0,
+            },
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_METHOD_DATA,
+                val: timeout,
+            },
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_METHOD_PUSH,
+                val: 0x21,
+            },
+        ]
+    }
+
+    /// Returns the MMIO write sequence to issue a typed FECS context-buffer size query.
+    pub fn fecs_query_ctx_size_mmio(query: FecsCtxSizeQuery) -> [MmioOp; 4] {
+        let method = match query {
+            FecsCtxSizeQuery::Main => FECS_METHOD_DISCOVER_IMAGE_SIZE,
+            FecsCtxSizeQuery::Zcull => 0x16,
+            FecsCtxSizeQuery::Pm => 0x25,
+            FecsCtxSizeQuery::Preempt => 0x1a,
+        };
+        [
+            MmioOp::Write32 {
+                reg: 0x40_9840,
+                val: u32::MAX,
+            },
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_CTXSW_MAILBOX_0,
+                val: 0,
+            },
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_METHOD_DATA,
+                val: 0,
+            },
+            MmioOp::Write32 {
+                reg: NV_PGRAPH_PRI_FECS_METHOD_PUSH,
+                val: method,
+            },
+        ]
+    }
+
     /// FECS golden context size discovery for Maxwell/Pascal pre-GSP bring-up. Pushes
     /// `FECS_METHOD_DISCOVER_IMAGE_SIZE` through `exec` (which returns the last read) and no
     /// other method: stock 580.178.04 does not follow it with `FECS_METHOD_HALT_PIPELINE`
