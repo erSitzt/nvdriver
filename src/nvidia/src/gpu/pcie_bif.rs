@@ -209,9 +209,11 @@ impl UpstreamTlsState {
         set_upstream_tls: &mut impl FnMut(u32) -> i32,
         cleanup_status: &mut Option<NvStatus>,
     ) {
-        if let Some(prev) = self.prev_tls.take() {
+        if let Some(prev) = self.prev_tls {
             if set_upstream_tls(prev) != 0 {
                 update_cleanup_err(cleanup_status, NvStatus(0x56));
+            } else {
+                self.prev_tls = None;
             }
         }
     }
@@ -623,10 +625,11 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                             io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
                             poll_xp_link_config_idle(io, delay_us)?;
                             let recovered = poll_settled_link_speed(io, delay_us)?;
+                            restore_xp_cfg0_rate_idle(io, recovered, orig_width_bits)?;
                             if recovered != before {
                                 return Err(NvStatus(0x65));
                             }
-                            restore_xp_cfg0_rate_idle(io, before, orig_width_bits)
+                            Ok(())
                         })();
                         if let Err(err) = recover {
                             update_cleanup_err(&mut cleanup_err, err);
@@ -3475,7 +3478,8 @@ mod tests {
         );
         assert_eq!(mock_ok.xp_triggers, 12); // 11 Gen3 attempts + 1 Gen1 recovery
 
-        // Case B: recovery XP link change stays stuck at Gen2 -> reports cleanup error `0x65`.
+        // Case B: recovery XP link change stays stuck at Gen2 -> normalizes CFG0 to settled Gen2
+        // and reports cleanup error `0x65`.
         let mut mock_stuck = AutoPartialMock::new(false);
         let mut bridge_tls2 = 1u32;
         let res_stuck = apply_legacy_bif_link_speed_with_upstream(
@@ -3498,5 +3502,40 @@ mod tests {
         );
         assert_eq!(bridge_tls2, 1);
         assert_eq!(mock_stuck.regs[1] & 0xf, 1);
+        assert_eq!(
+            mock_stuck.regs[9] & 0x000c_0000,
+            pascal_link_rate_bits(PcieSpeed::Gen2)
+        );
+
+        // Case C: inner upstream TLS restore fails once (-5); outer rollback retries and succeeds.
+        let mut mock_retry = AutoPartialMock::new(true);
+        let mut bridge_tls3 = 1u32;
+        let mut restore_attempts = 0u32;
+        let res_retry = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 1,
+            |v| {
+                if v == 1 {
+                    restore_attempts += 1;
+                    if restore_attempts == 1 {
+                        return -5;
+                    }
+                }
+                bridge_tls3 = v;
+                0
+            },
+            &mut mock_retry,
+            |_| {},
+        );
+        assert_eq!(
+            res_retry,
+            Err(LegacyBifError {
+                status: NvStatus(0xffff),
+                cleanup_status: Some(NvStatus(0x56)),
+            })
+        );
+        assert_eq!(restore_attempts, 2);
+        assert_eq!(bridge_tls3, 1);
     }
 }
