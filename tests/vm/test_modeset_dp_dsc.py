@@ -5887,6 +5887,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_head_state {{
     bool hw_active, hw_win_off, hw_win_off_unconfirmed, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
     u32 dpy_id, hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    u32 hw_evo_wh, hw_evo_storage;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u32 cursor_surface_handle, lut_seq;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
@@ -6073,6 +6074,10 @@ static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) {{ (v
 {extract_function(source, "static void kms_dp_update_head_cleanup(")}
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip) {{
     (void)d; (void)hs; (void)skip; return true;
+}}
+static bool kms_is_evo(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
+static int kms_hw_commit_head_evo(struct nv_rs_kms_device *d, const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)c; return 0;
 }}
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return true; }}
