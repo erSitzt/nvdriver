@@ -132,8 +132,8 @@ a new entry starts at SD-26.
   teardown waits about a dozen times under the RM node lock, so a hung group may use the limit once.
 - **Stock's likely reason.** Guess: 4 s is the general GPU timeout.
 - **Suspect it when.** RM calls of other GPUs stall for up to about 6 s after a process was killed,
-  or `cuCtxCreate` fails after a grid of more than 4 s was killed. Maxwell has no engine reset for
-  that case yet.
+  or `cuCtxCreate` fails after a grid of more than 4 s was killed. GM107 then resets the graphics
+  engine (`rc_reset_gm107_gr`); GM108 and GM20x have no engine reset for that case yet.
 - **Status.** Open.
 
 ### SD-107 — GV100 VF status copy requires clean command retirement
