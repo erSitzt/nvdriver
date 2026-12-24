@@ -2720,6 +2720,9 @@ pub trait OsMemory {
             Ok(v) => v,
             Err(st) => return st,
         };
+        if val < max_sub && (max_sub - val) >= 0x1_0000_0000 {
+            return status::INVALID_ARGUMENT;
+        }
         let updated_max = val > max_sub;
         if updated_max && (val - max_sub) >= 0x1_0000_0000 {
             let prev_sem32 = match self.kernel_read_u32_status(sem_gpu, sem_pages, sem_off) {
