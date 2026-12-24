@@ -542,6 +542,10 @@ fn run_pascal_xp_link_change_attempts<R: RegisterIo>(
     let trigger = (cfg0_target & !0xf) | 0x1;
     let mut last_after = target;
     for attempt in 0..attempts {
+        if attempt > 0 {
+            poll_xp_link_config_idle(io, delay_us)?;
+            poll_link_training_clear(io, delay_us, 250)?;
+        }
         io.write32(NV_XP_PL_LINK_CONFIG_0, trigger)?;
         poll_xp_link_config_idle(io, delay_us)?;
         last_after = poll_settled_link_speed(io, delay_us)?;
@@ -780,16 +784,21 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         } else {
             update_reg_saved(io, NV_XP_PL_CYA_1, 0, 0x0080_0000, &mut s_cya1)?;
         }
+        // Drain any in-flight CFG0 directive, refresh settled link speed unconditionally,
+        // and re-read/verify CFG0 idle right before computing `cfg0_new` so neither an
+        // in-flight directive nor an intervening CFG0 change during `poll_settled_link_speed`
+        // can leave `cfg0_old` stale.
+        let cfg0_pre = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
+        if (cfg0_pre & 0x1f) != 0 {
+            let _ = poll_xp_link_config_idle(io, &mut delay_us)?;
+        }
+        before = poll_settled_link_speed(io, &mut delay_us)?;
         let cfg0_cur = read_valid_bar0(io, NV_XP_PL_LINK_CONFIG_0)?;
         let cfg0_old = if (cfg0_cur & 0x1f) == 0 {
             cfg0_cur
         } else {
             poll_xp_link_config_idle(io, &mut delay_us)?
         };
-        // Refresh settled link status unconditionally right before computing `cfg0_new` so
-        // both `cfg0_new` and the `before >= target` fast path reflect current link state
-        // even if link speed drifted while CFG0 was already idle.
-        before = poll_settled_link_speed(io, &mut delay_us)?;
         let cfg0_new = (cfg0_old & !0x000c_0000) | pascal_link_rate_bits(before);
         if cfg0_new != cfg0_old {
             io.write32(NV_XP_PL_LINK_CONFIG_0, cfg0_new)?;
@@ -799,7 +808,8 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         //   * `+0x4f0` (`_nv017590rm` on `GM107–GM206` & `GP100–GP104`, no-op on `GP106–GP108`):
         //     `0x8b940[4:0] = chip_bits`, `0x8c384 |= 0xc000_0004`, `0x88708 |= 1`
         //   * `+0x330` (`_nv017286rm` on `GM107–GP108`): `0x88484 = 0x13`
-        //   * `0x8807c & 0x20`: `0x88080 |= 0x100` (Extended Tag Field Enable)
+        //   * `0x8807c & 0x20`: `0x88080 |= 0x100` (Extended Tag Field Enable; mask out RW1C
+        //     PCIe Device Status bits `[19:16]` on both enable write and rollback restore)
         //   * `+0x4a0` (`_nv017290rm` `0x88150 |= 0x80`) + `+0x4a8` (`_nv017297rm` `0x88150 |= 0x100`)
         if let Some(cya_bits) = chip.r8b940_cya_bits() {
             update_reg_saved(io, NV_XP_CYA_8B940, 0x1f, cya_bits, &mut s_8b940)?;
@@ -809,7 +819,13 @@ pub fn apply_legacy_bif_link_speed_with_upstream<R: RegisterIo>(
         update_reg_saved(io, NV_XVE_PRIV_MISC_2, u32::MAX, 0x13, &mut s_88484)?;
         let devcap = read_valid_bar0(io, NV_XVE_DEVICE_CAPABILITY)?;
         if (devcap & 0x20) != 0 {
-            update_reg_saved(io, NV_XVE_DEVICE_CONTROL_STATUS, 0, 0x100, &mut s_88080)?;
+            const XVE_DEV_CTRL_STATUS_RW1C_MASK: u32 = 0x000f_0000;
+            let cur = read_valid_bar0(io, NV_XVE_DEVICE_CONTROL_STATUS)?;
+            if (cur & 0x100) == 0 {
+                let base = cur & !XVE_DEV_CTRL_STATUS_RW1C_MASK;
+                io.write32(NV_XVE_DEVICE_CONTROL_STATUS, base | 0x100)?;
+                s_88080 = Some(base);
+            }
         }
         update_reg_saved(io, NV_XVE_PRIV_XV_0, 0, 0x180, &mut s_88150)?;
         Ok(())
@@ -965,6 +981,23 @@ impl PcieBifState {
         poll_link_training_clear(io, delay_us, 500)
     }
 
+    fn strobe_retrain_and_wait_settled(
+        io: &mut impl RegisterIo,
+        cur1: u32,
+        retrain_triggered: Option<&mut bool>,
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<Option<PcieSpeed>, NvStatus> {
+        io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
+        if let Some(flag) = retrain_triggered {
+            *flag = true;
+        }
+        // Allow hardware time to assert `LINK_STATUS_TRAINING_BIT` after the strobe so the
+        // first status read cannot observe the pre-retrain speed before training begins.
+        delay_us(500);
+        let settled = Self::wait_for_link_training_clear(io, delay_us)?;
+        Ok(PcieSpeed::from_raw(((settled >> 16) & 0xf) as u8))
+    }
+
     /// Restores the endpoint's saved `NV_XVE_LINK_CONTROL_STATUS_2` target and, if a retrain had
     /// already been kicked off, waits for any in-flight training to clear before issuing a
     /// recovery retrain strobe (and when `wait_for_settle` is true, verifies the link settles
@@ -991,17 +1024,14 @@ impl PcieBifState {
                 }
                 st
             };
-            io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
             if wait_for_settle {
-                // Allow hardware time to assert `LINK_STATUS_TRAINING_BIT` after the strobe so
-                // the first status read cannot observe the pre-retrain speed before training begins.
-                delay_us(500);
-                let settled = Self::wait_for_link_training_clear(io, delay_us)?;
-                let after =
-                    PcieSpeed::from_raw(((settled >> 16) & 0xf) as u8).ok_or(NvStatus(0x56))?;
+                let after = Self::strobe_retrain_and_wait_settled(io, cur1, None, delay_us)?
+                    .ok_or(NvStatus(0x56))?;
                 if after != orig_negotiated {
                     return Err(NvStatus(0x65));
                 }
+            } else {
+                io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
             }
         }
         Ok(())
@@ -1026,14 +1056,13 @@ impl PcieBifState {
             // Wait for any unrelated in-flight training to clear before issuing the forward
             // retrain strobe so hardware does not ignore the strobe.
             let cur1 = Self::wait_for_link_training_clear(io, delay_us)?;
-            io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
-            retrain_triggered = true;
-            // Allow hardware time to assert `LINK_STATUS_TRAINING_BIT` after the strobe so the
-            // first status read cannot observe the pre-retrain speed before training begins.
-            delay_us(500);
-            let settled = Self::wait_for_link_training_clear(io, delay_us)?;
-            let after =
-                PcieSpeed::from_raw(((settled >> 16) & 0xf) as u8).unwrap_or(PcieSpeed::Gen1);
+            let after = Self::strobe_retrain_and_wait_settled(
+                io,
+                cur1,
+                Some(&mut retrain_triggered),
+                delay_us,
+            )?
+            .unwrap_or(PcieSpeed::Gen1);
             if rollback_on_shortfall && after < effective {
                 return Err(NvStatus(0x65));
             }
@@ -4126,5 +4155,270 @@ mod tests {
             pascal_link_rate_bits(PcieSpeed::Gen3)
         );
         assert_eq!(mock.xp_triggers, 0);
+    }
+
+    #[test]
+    fn xp_retry_revalidates_cfg0_idle_and_link_training_after_delay() {
+        struct RetryBusyMock {
+            cfg0: u32,
+            lcs: u32,
+            triggers: usize,
+            retry_cfg0_busy: bool,
+            retry_training: bool,
+            saw_retry_cfg0_poll: bool,
+            saw_retry_training_poll: bool,
+        }
+        impl RegisterIo for RetryBusyMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        if self.retry_cfg0_busy {
+                            self.retry_cfg0_busy = false;
+                            self.saw_retry_cfg0_poll = true;
+                            Ok(self.cfg0 | 0x1)
+                        } else {
+                            Ok(self.cfg0)
+                        }
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.retry_training {
+                            self.retry_training = false;
+                            self.saw_retry_training_poll = true;
+                            Ok(self.lcs | LINK_STATUS_TRAINING_BIT)
+                        } else {
+                            Ok(self.lcs)
+                        }
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    if (value & 0x1) != 0 {
+                        assert!(
+                            !self.retry_cfg0_busy && !self.retry_training,
+                            "XP retry fired before CFG0 idle and link training cleared"
+                        );
+                        self.triggers += 1;
+                        self.cfg0 = value & !0x1f;
+                        if self.triggers == 1 {
+                            // First attempt stays at Gen1, then hardware starts training during
+                            // the 1 ms inter-attempt delay.
+                            self.lcs = (16 << 20) | (1 << 16);
+                        } else {
+                            self.lcs = (16 << 20) | (3 << 16);
+                        }
+                    } else {
+                        self.cfg0 = value;
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let mock = RetryBusyMock {
+            cfg0: 0x0008_0000,
+            lcs: (16 << 20) | (1 << 16),
+            triggers: 0,
+            retry_cfg0_busy: false,
+            retry_training: false,
+            saw_retry_cfg0_poll: false,
+            saw_retry_training_poll: false,
+        };
+        struct PostAttempt1Mock {
+            inner: RetryBusyMock,
+            armed: bool,
+            post_trigger1_lcs_seen: bool,
+        }
+        impl RegisterIo for PostAttempt1Mock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let v = self.inner.read32(offset)?;
+                if self.armed && offset == NV_XVE_LINK_CONTROL_STATUS {
+                    self.armed = false;
+                    self.post_trigger1_lcs_seen = true;
+                    self.inner.retry_cfg0_busy = true;
+                    self.inner.retry_training = true;
+                }
+                Ok(v)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)?;
+                if offset == NV_XP_PL_LINK_CONFIG_0
+                    && (value & 0x1) != 0
+                    && self.inner.triggers == 1
+                {
+                    self.armed = true;
+                }
+                Ok(())
+            }
+        }
+        let mut post_mock = PostAttempt1Mock {
+            inner: mock,
+            armed: false,
+            post_trigger1_lcs_seen: false,
+        };
+        let res = run_pascal_xp_link_change_attempts(
+            &mut post_mock,
+            PcieSpeed::Gen3,
+            pascal_lane_width_bits(16),
+            3,
+            None,
+            &mut |_| {},
+        );
+        assert!(post_mock.post_trigger1_lcs_seen);
+        assert!(post_mock.inner.saw_retry_cfg0_poll);
+        assert!(post_mock.inner.saw_retry_training_poll);
+        assert_eq!(post_mock.inner.triggers, 2);
+        assert_eq!(res, Ok(PcieSpeed::Gen3));
+    }
+
+    #[test]
+    fn legacy_bif_preserves_rw1c_device_status_on_enable_and_rollback() {
+        struct Rw1cMock {
+            lcs: u32,
+            lcs2: u32,
+            dev_ctrl_status: u32,
+            cfg0: u32,
+        }
+        impl RegisterIo for Rw1cMock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                Ok(match offset {
+                    NV_XVE_PRIV_XV_BLKCG2_PCIE => (1 << 12) | 1,
+                    NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                    NV_XVE_DEVICE_CAPABILITY => 0x20,
+                    NV_XVE_DEVICE_CONTROL_STATUS => self.dev_ctrl_status,
+                    NV_XP_PL_LINK_CONFIG_0 => self.cfg0,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                    NV_XVE_DEVICE_CONTROL_STATUS => {
+                        // Bits [19:16] are RW1C: writing 1 clears pending status bits.
+                        let cleared = value & 0x000f_0000;
+                        let kept_status = (self.dev_ctrl_status & 0x000f_0000) & !cleared;
+                        self.dev_ctrl_status = (value & !0x000f_0000) | kept_status;
+                    }
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        self.cfg0 = value & !0x1f;
+                        if (value & 0x1) != 0 {
+                            self.lcs = (16 << 20) | (3 << 16);
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+
+        // Case 1: successful Gen3 promotion enables Extended Tag (`0x100`) without clearing RW1C bits.
+        let mut ok_mock = Rw1cMock {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            dev_ctrl_status: 0x000f_0000 | 0x0020,
+            cfg0: 0x0008_0000,
+        };
+        let ok = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 3,
+            |_| 0,
+            &mut ok_mock,
+            |_| {},
+        );
+        assert_eq!(
+            ok,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert_eq!(ok_mock.dev_ctrl_status, 0x000f_0120);
+
+        // Case 2: rollback on upstream TLS failure restores `0x100` to 0 without clearing RW1C bits.
+        let mut rb_mock = Rw1cMock {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            dev_ctrl_status: 0x000f_0000 | 0x0020,
+            cfg0: 0x0008_0000,
+        };
+        let err = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 1,
+            |_| -5,
+            &mut rb_mock,
+            |_| {},
+        );
+        assert!(err.is_err());
+        assert_eq!(rb_mock.dev_ctrl_status, 0x000f_0020);
+    }
+
+    #[test]
+    fn legacy_bif_rereads_cfg0_after_poll_settled_link_speed() {
+        struct PostWaitCfg0Mock {
+            lcs_reads: usize,
+            cfg0_reads: usize,
+            cfg0: u32,
+            saw_busy_cfg0: bool,
+        }
+        impl RegisterIo for PostWaitCfg0Mock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_PRIV_XV_BLKCG2_PCIE => Ok((1 << 12) | 1),
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        self.lcs_reads += 1;
+                        if self.lcs_reads == 1 {
+                            Ok((16 << 20) | (1 << 16))
+                        } else {
+                            // During the pre-CFG0 `poll_settled_link_speed`, hardware updates
+                            // unrelated CFG0 bits (`0x0040_0000`) and briefly marks CFG0 busy.
+                            self.cfg0 = 0x0048_0001;
+                            Ok((16 << 20) | (3 << 16))
+                        }
+                    }
+                    NV_XP_PL_LINK_CONFIG_0 => {
+                        self.cfg0_reads += 1;
+                        let v = self.cfg0;
+                        if (v & 0x1f) != 0 {
+                            self.saw_busy_cfg0 = true;
+                            self.cfg0 &= !0x1f;
+                        }
+                        Ok(v)
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NV_XP_PL_LINK_CONFIG_0 {
+                    self.cfg0 = value & !0x1f;
+                }
+                Ok(())
+            }
+        }
+
+        let mut mock = PostWaitCfg0Mock {
+            lcs_reads: 0,
+            cfg0_reads: 0,
+            cfg0: 0x0008_0000,
+            saw_busy_cfg0: false,
+        };
+        let res = apply_legacy_bif_link_speed_with_upstream(
+            LegacyBifChip::Gp102ToGp104,
+            3,
+            || 3,
+            |_| 0,
+            &mut mock,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(Some((PcieSpeed::Gen3, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert!(mock.saw_busy_cfg0);
+        // Must preserve the post-wait `0x0040_0000` width/misc bit while updating rate to Gen3.
+        assert_eq!(
+            mock.cfg0,
+            0x0040_0000 | pascal_link_rate_bits(PcieSpeed::Gen3)
+        );
     }
 }
