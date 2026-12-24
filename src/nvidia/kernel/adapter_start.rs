@@ -1964,18 +1964,23 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
 
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
 /// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
-/// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
+/// Returns `Ok(Some((before, target, after)))` if a link speed transition was attempted and
+/// succeeded, `Ok(None)` if no override applied, or `Err(LegacyBifError)` preserving primary
+/// and rollback/cleanup statuses.
 #[inline(never)]
 pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
     io: &mut R,
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
     delay_us: impl FnMut(u32),
-) -> Option<(
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-)> {
+) -> Result<
+    Option<(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    )>,
+    nv_rs_core::gpu::pcie_bif::LegacyBifError,
+> {
     let req_gen = effective_force_pcie_gen(pci);
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
     nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
@@ -1987,6 +1992,45 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
         io,
         delay_us,
     )
+}
+
+#[inline(never)]
+fn record_legacy_pcie_gen_outcome(
+    pci: *mut core::ffi::c_void,
+    outcome: Result<
+        Option<(
+            nv_rs_core::gpu::pcie_bif::PcieSpeed,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        )>,
+        nv_rs_core::gpu::pcie_bif::LegacyBifError,
+    >,
+) {
+    match outcome {
+        Ok(Some((before, target, after))) => {
+            let note = ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
+            // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies only immediate note words.
+            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, note) };
+        }
+        Ok(None) => {}
+        Err(err) => {
+            // SAFETY: `pci` is valid and `nv_rs_bringup_note` records immediate status diagnostics.
+            unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_LEGACY_PCIE_GEN,
+                    0x8000_0000 | (err.status.0 & 0x7fff_ffff),
+                );
+                if let Some(cleanup_status) = err.cleanup_status {
+                    nv_rs_bringup_note(
+                        pci,
+                        NOTE_LEGACY_PCIE_GEN,
+                        0x8100_0000 | (cleanup_status.0 & 0x00ff_ffff),
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Applies stock 580.178.04 automatic Maxwell/Pascal BIF link speed initialization
@@ -2912,43 +2956,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::AutoLegacyBif => {
             // SAFETY: `nv_rs_os_busy_us` and `nv_rs_bringup_note` are thread-safe kernel runtime
             // helpers called with the valid `pci` handle from `GpuLease`.
-            match apply_legacy_bif_pcie_gen(pci, profile.id, &mut guard, |us| unsafe {
+            let outcome = apply_legacy_bif_pcie_gen(pci, profile.id, &mut guard, |us| unsafe {
                 nv_rs_os_busy_us(us)
-            }) {
-                Ok(Some((before, target, after))) => {
-                    let note =
-                        ((before as u32) << 16) | ((target as u32) << 8) | (after as u32);
-                    // SAFETY: `pci` is valid and `nv_rs_bringup_note` copies only immediate note words.
-                    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_PCIE_GEN, note) };
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    // SAFETY: `pci` is valid and `nv_rs_bringup_note` records immediate status diagnostics.
-                    unsafe {
-                        nv_rs_bringup_note(
-                            pci,
-                            NOTE_LEGACY_PCIE_GEN,
-                            0x8000_0000 | (err.status.0 & 0x7fff_ffff),
-                        );
-                        if let Some(cleanup_status) = err.cleanup_status {
-                            nv_rs_bringup_note(
-                                pci,
-                                NOTE_LEGACY_PCIE_GEN,
-                                0x8100_0000 | (cleanup_status.0 & 0x00ff_ffff),
-                            );
-                        }
-                    }
-                }
-            }
+            });
+            record_legacy_pcie_gen_outcome(pci, outcome);
         }
         nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::OptInOverride(_) => {
-            let _ = apply_opt_in_pcie_gen_override(
+            let outcome = apply_opt_in_pcie_gen_override(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
                 // SAFETY: `nv_rs_os_busy_us` delays deterministically for PCIe link poll backoff.
                 |us| unsafe { nv_rs_os_busy_us(us) },
             );
+            record_legacy_pcie_gen_outcome(pci, outcome);
         }
         nv_rs_core::gpu::pcie_bif::LegacyPcieGenAction::Untouched => {}
     }

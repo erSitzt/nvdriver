@@ -174,8 +174,10 @@ pub fn resolve_pcie_gen_action_for_bdf(
 /// Applies an opt-in PCIe link-speed override with upstream bridge coordination:
 /// - Validates `req_gen` in `u32` before narrowing (rejecting out-of-range values like `258`).
 /// - Clamps to `min(device_max, upstream_max)`.
-/// - Saves the upstream bridge's original `PCI_EXP_LNKCTL2_TLS` before raising it, and
-///   restores the saved upstream target if link retraining fails.
+/// - Saves the upstream bridge's original `PCI_EXP_LNKCTL2_TLS` before raising it.
+/// - On training failure or settled shortfall, restores both bridge and endpoint targets before
+///   issuing and waiting for a recovery retrain, reporting any rollback/settle failure via
+///   `LegacyBifError::cleanup_status`.
 pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     req_gen: u32,
     device_max: PcieSpeed,
@@ -183,37 +185,73 @@ pub fn apply_pcie_gen_override_with_upstream<R: RegisterIo>(
     get_upstream_tls: impl FnOnce() -> i32,
     mut set_upstream_tls: impl FnMut(u32) -> i32,
     io: &mut R,
-    delay_us: impl FnMut(u32),
-) -> Option<(PcieSpeed, PcieSpeed, PcieSpeed)> {
-    let requested = PcieSpeed::from_u32(req_gen)?;
+    mut delay_us: impl FnMut(u32),
+) -> Result<Option<(PcieSpeed, PcieSpeed, PcieSpeed)>, LegacyBifError> {
+    let Some(requested) = PcieSpeed::from_u32(req_gen) else {
+        return Ok(None);
+    };
     if requested < PcieSpeed::Gen2 {
-        return None;
+        return Ok(None);
     }
     let upstream_max = resolve_upstream_max_speed(upstream_raw, device_max);
     let effective = requested.min(device_max).min(upstream_max);
     if effective < PcieSpeed::Gen2 {
-        return None;
+        return Ok(None);
     }
     let bif = PcieBifState::new(device_max);
-    let before = bif.read_link_status(io).ok()?.speed;
+    let before = bif
+        .read_link_status(io)
+        .map_err(LegacyBifError::primary)?
+        .speed;
     if before >= effective {
-        return Some((before, effective, before));
+        return Ok(Some((before, effective, before)));
     }
     let prev_upstream_raw = get_upstream_tls();
     if prev_upstream_raw < 0 {
-        return None;
+        return Err(LegacyBifError::primary(NvStatus(0x56)));
     }
     let prev_upstream = prev_upstream_raw as u32;
     if set_upstream_tls(effective as u32) != 0 {
-        return None;
+        return Err(LegacyBifError::primary(NvStatus(0x56)));
     }
-    match bif.force_link_speed_exact_with_retrain(io, requested, upstream_max, delay_us) {
-        Ok((before, after)) => Some((before, effective, after)),
-        Err(_) => {
-            if (1..=5).contains(&prev_upstream) && prev_upstream != effective as u32 {
-                let _ = set_upstream_tls(prev_upstream);
+    match bif.retrain_to_effective_speed_deferred(io, before, effective, true, &mut delay_us) {
+        Ok((before, after)) => Ok(Some((before, effective, after))),
+        Err((status, endpoint_rollback)) => {
+            let mut cleanup_status = None;
+            // Restore both saved targets (bridge TLS + endpoint LCS2) independently before
+            // requesting a single recovery retrain and waiting for training to settle.
+            if (1..=5).contains(&prev_upstream)
+                && prev_upstream != effective as u32
+                && set_upstream_tls(prev_upstream) != 0
+            {
+                update_cleanup_err(&mut cleanup_status, NvStatus(0x56));
             }
-            None
+            if let Some((orig_lcs2, retrain_triggered)) = endpoint_rollback {
+                match io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2) {
+                    Ok(()) => {
+                        if retrain_triggered {
+                            if let Err(err) = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)
+                                .and_then(|cur1| {
+                                    io.write32(
+                                        NV_XVE_LINK_CONTROL_STATUS,
+                                        cur1 | LINK_CTRL_RETRAIN_BIT,
+                                    )
+                                })
+                                .and_then(|()| {
+                                    PcieBifState::wait_for_link_training_clear(io, &mut delay_us)
+                                })
+                            {
+                                update_cleanup_err(&mut cleanup_status, err);
+                            }
+                        }
+                    }
+                    Err(err) => update_cleanup_err(&mut cleanup_status, err),
+                }
+            }
+            Err(LegacyBifError {
+                status,
+                cleanup_status,
+            })
         }
     }
 }
@@ -826,43 +864,33 @@ impl PcieBifState {
         poll_link_training_clear(io, delay_us, 500).map(|_| ())
     }
 
-    fn retrain_to_effective_speed_with_policy(
+    fn retrain_to_effective_speed_deferred(
         &self,
         io: &mut impl RegisterIo,
         before: PcieSpeed,
         effective: PcieSpeed,
         rollback_on_shortfall: bool,
-        mut delay_us: impl FnMut(u32),
-    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
-        let orig_lcs2 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS_2)?;
+        delay_us: &mut impl FnMut(u32),
+    ) -> Result<(PcieSpeed, PcieSpeed), (NvStatus, Option<(u32, bool)>)> {
+        let orig_lcs2 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS_2).map_err(|e| (e, None))?;
         io.write32(
             NV_XVE_LINK_CONTROL_STATUS_2,
             (orig_lcs2 & !0xf) | (effective as u32),
-        )?;
+        )
+        .map_err(|e| (e, None))?;
         let mut retrain_triggered = false;
-        let result = (|| {
+        let res = (|| {
             let cur1 = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS)?;
             io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT)?;
             retrain_triggered = true;
-            Self::wait_for_link_training_clear(io, &mut delay_us)?;
+            Self::wait_for_link_training_clear(io, delay_us)?;
             let after = self.read_link_status(io)?.speed;
             if rollback_on_shortfall && after < effective {
                 return Err(NvStatus(0x65));
             }
             Ok((before, after))
         })();
-        if result.is_err() {
-            // Once the target write succeeds, restore the original target on
-            // any subsequent error; issue a rollback retrain strobe only if
-            // restoring `orig_lcs2` succeeded, a retrain was already kicked
-            // off, and the rollback LCS read returns a valid BAR0 baseline.
-            if io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2).is_ok() && retrain_triggered {
-                if let Ok(cur1) = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
-                    let _ = io.write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT);
-                }
-            }
-        }
-        result
+        res.map_err(|e| (e, Some((orig_lcs2, retrain_triggered))))
     }
 
     fn retrain_to_effective_speed(
@@ -870,24 +898,28 @@ impl PcieBifState {
         io: &mut impl RegisterIo,
         before: PcieSpeed,
         effective: PcieSpeed,
-        delay_us: impl FnMut(u32),
+        mut delay_us: impl FnMut(u32),
     ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
-        self.retrain_to_effective_speed_with_policy(io, before, effective, false, delay_us)
-    }
-
-    fn force_link_speed_exact_with_retrain(
-        &self,
-        io: &mut impl RegisterIo,
-        requested: PcieSpeed,
-        upstream_max: PcieSpeed,
-        delay_us: impl FnMut(u32),
-    ) -> Result<(PcieSpeed, PcieSpeed), NvStatus> {
-        let before = self.read_link_status(io)?.speed;
-        let effective = requested.min(self.max_speed).min(upstream_max);
-        if before >= effective {
-            return Ok((before, before));
+        match self.retrain_to_effective_speed_deferred(io, before, effective, false, &mut delay_us)
+        {
+            Ok(ok) => Ok(ok),
+            Err((err, endpoint_rollback)) => {
+                if let Some((orig_lcs2, retrain_triggered)) = endpoint_rollback {
+                    // Once the target write succeeds, restore the original target on any
+                    // subsequent error; issue a rollback retrain strobe only if restoring
+                    // `orig_lcs2` succeeded and a retrain was already kicked off.
+                    if io.write32(NV_XVE_LINK_CONTROL_STATUS_2, orig_lcs2).is_ok()
+                        && retrain_triggered
+                    {
+                        if let Ok(cur1) = read_valid_bar0(io, NV_XVE_LINK_CONTROL_STATUS) {
+                            let _ = io
+                                .write32(NV_XVE_LINK_CONTROL_STATUS, cur1 | LINK_CTRL_RETRAIN_BIT);
+                        }
+                    }
+                }
+                Err(err)
+            }
         }
-        self.retrain_to_effective_speed_with_policy(io, before, effective, true, delay_us)
     }
 
     /// Forces a target PCIe generation (`#168`: mining card Gen1->Gen2 / legacy host Gen3),
@@ -1139,7 +1171,7 @@ mod tests {
             &mut regs,
             |_| {},
         );
-        assert_eq!(res, None);
+        assert_eq!(res, Err(LegacyBifError::primary(NvStatus(0x56))));
         assert_eq!(bridge_tls, 1);
         assert_eq!(regs.inner.lcs2, 0xa1);
         assert_eq!(regs.rollback_writes, 1);
@@ -1250,7 +1282,7 @@ mod tests {
             &mut regs,
             |_| {},
         );
-        assert_eq!(res, None);
+        assert_eq!(res, Ok(None));
         assert_eq!(writes, 0);
         assert_eq!(upstream_tls, 1);
         assert_eq!(regs.lcs2, 1);
@@ -1278,13 +1310,14 @@ mod tests {
         );
         assert_eq!(
             gen5_res,
-            Some((PcieSpeed::Gen5, PcieSpeed::Gen4, PcieSpeed::Gen5))
+            Ok(Some((PcieSpeed::Gen5, PcieSpeed::Gen4, PcieSpeed::Gen5)))
         );
         assert_eq!(gen5_writes, 0);
         assert_eq!(gen5_upstream_tls, 5);
         assert_eq!(gen5_regs.lcs2, 5);
 
-        // Timed-out retrain must roll back both GPU lcs2 and upstream bridge TLS to Gen1.
+        // Timed-out retrain must roll back both GPU lcs2 and upstream bridge TLS to Gen1,
+        // and report recovery retrain timeout in `cleanup_status`.
         let mut stuck = MockBifRegs {
             lcs: LINK_STATUS_TRAINING_BIT | (1 << 16),
             lcs2: 1,
@@ -1303,7 +1336,13 @@ mod tests {
             &mut stuck,
             |_| {},
         );
-        assert_eq!(res, None);
+        assert_eq!(
+            res,
+            Err(LegacyBifError {
+                status: NvStatus(0x65),
+                cleanup_status: Some(NvStatus(0x65)),
+            })
+        );
         assert_eq!(stuck.lcs2 & 0xf, 1);
         assert_eq!(bridge_tls, 1);
 
@@ -1354,7 +1393,7 @@ mod tests {
         );
         assert_eq!(
             res,
-            Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3))
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
         );
         assert_eq!(ok_bridge_tls, 3);
         assert_eq!(ok_regs.lcs2 & 0xf, 3);
@@ -2500,7 +2539,7 @@ mod tests {
                 &mut tls_write_fail_regs,
                 |_| {},
             ),
-            None
+            Err(LegacyBifError::primary(NvStatus(0x56)))
         );
         assert_eq!(tls_write_fail_regs.lcs2, 1);
 
@@ -2644,15 +2683,71 @@ mod tests {
                 &mut override_regs,
                 |_| {},
             ),
-            None
+            Err(LegacyBifError::primary(NvStatus(0x56)))
         );
         assert!(!upstream_set_called);
         assert_eq!(override_regs.lcs2, 1);
 
-        //   (d) Retrain settling below effective target restores upstream TLS and returns `None`.
-        let mut shortfall_regs = MockBifRegs {
+        //   (d) Retrain settling below effective target restores bridge TLS and endpoint LCS2
+        //       BEFORE issuing a single settled recovery retrain, and returns `Err(0x65)`.
+        struct OrderedShortfallRegs<'a> {
+            lcs: u32,
+            lcs2: u32,
+            recovery_training_polls: u32,
+            bridge_tls: &'a core::cell::Cell<u32>,
+            bridge_restored_before_recovery_retrain: bool,
+            endpoint_restored_before_recovery_retrain: bool,
+            retrains: u32,
+            fail_endpoint_restore: bool,
+        }
+        impl RegisterIo for OrderedShortfallRegs<'_> {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS => {
+                        if self.retrains == 2 && self.recovery_training_polls > 0 {
+                            self.recovery_training_polls -= 1;
+                            if self.recovery_training_polls == 0 {
+                                self.lcs &= !LINK_STATUS_TRAINING_BIT;
+                            }
+                        }
+                        Ok(self.lcs)
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    NV_XVE_LINK_CONTROL_STATUS_2 => {
+                        if self.retrains == 1 && (value & 0xf) == 1 && self.fail_endpoint_restore {
+                            return Err(NvStatus(0x1f));
+                        }
+                        self.lcs2 = value;
+                    }
+                    NV_XVE_LINK_CONTROL_STATUS if (value & LINK_CTRL_RETRAIN_BIT) != 0 => {
+                        self.retrains += 1;
+                        if self.retrains == 2 {
+                            self.bridge_restored_before_recovery_retrain =
+                                self.bridge_tls.get() == 1;
+                            self.endpoint_restored_before_recovery_retrain = (self.lcs2 & 0xf) == 1;
+                            self.lcs |= LINK_STATUS_TRAINING_BIT;
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+        }
+        let bridge_tls_cell = core::cell::Cell::new(1u32);
+        let mut shortfall_regs = OrderedShortfallRegs {
             lcs: (16 << 20) | (1 << 16),
             lcs2: 1,
+            recovery_training_polls: 2,
+            bridge_tls: &bridge_tls_cell,
+            bridge_restored_before_recovery_retrain: false,
+            endpoint_restored_before_recovery_retrain: false,
+            retrains: 0,
+            fail_endpoint_restore: false,
         };
         let mut tls_history = [0u32; 4];
         let mut tls_count = 0usize;
@@ -2665,14 +2760,90 @@ mod tests {
                 |target| {
                     tls_history[tls_count] = target;
                     tls_count += 1;
+                    bridge_tls_cell.set(target);
                     0
                 },
                 &mut shortfall_regs,
                 |_| {},
             ),
-            None
+            Err(LegacyBifError::primary(NvStatus(0x65)))
         );
         assert_eq!(&tls_history[..tls_count], &[3, 1]);
         assert_eq!(shortfall_regs.lcs2 & 0xf, 1);
+        assert_eq!(shortfall_regs.retrains, 2);
+        assert!(shortfall_regs.bridge_restored_before_recovery_retrain);
+        assert!(shortfall_regs.endpoint_restored_before_recovery_retrain);
+        assert_eq!(shortfall_regs.recovery_training_polls, 0);
+        assert_eq!(shortfall_regs.lcs & LINK_STATUS_TRAINING_BIT, 0);
+
+        //   (e) Failed endpoint LCS2 restore on settled shortfall still restores bridge TLS
+        //       independently, skips the recovery retrain strobe, and reports `cleanup_status`.
+        let ep_bridge_tls = core::cell::Cell::new(1u32);
+        let mut ep_fail_regs = OrderedShortfallRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            recovery_training_polls: 0,
+            bridge_tls: &ep_bridge_tls,
+            bridge_restored_before_recovery_retrain: false,
+            endpoint_restored_before_recovery_retrain: false,
+            retrains: 0,
+            fail_endpoint_restore: true,
+        };
+        let mut ep_tls_history = [0u32; 4];
+        let mut ep_tls_count = 0usize;
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                3,
+                PcieSpeed::Gen3,
+                4,
+                || 1,
+                |target| {
+                    ep_tls_history[ep_tls_count] = target;
+                    ep_tls_count += 1;
+                    0
+                },
+                &mut ep_fail_regs,
+                |_| {},
+            ),
+            Err(LegacyBifError {
+                status: NvStatus(0x65),
+                cleanup_status: Some(NvStatus(0x1f)),
+            })
+        );
+        assert_eq!(&ep_tls_history[..ep_tls_count], &[3, 1]);
+        assert_eq!(ep_fail_regs.lcs2 & 0xf, 3);
+        assert_eq!(ep_fail_regs.retrains, 1);
+
+        //   (f) Failed bridge TLS restore on settled shortfall still restores endpoint LCS2,
+        //       settles recovery retrain, and surfaces bridge restore error in `cleanup_status`.
+        let br_bridge_tls = core::cell::Cell::new(1u32);
+        let mut br_fail_regs = OrderedShortfallRegs {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            recovery_training_polls: 1,
+            bridge_tls: &br_bridge_tls,
+            bridge_restored_before_recovery_retrain: false,
+            endpoint_restored_before_recovery_retrain: false,
+            retrains: 0,
+            fail_endpoint_restore: false,
+        };
+        assert_eq!(
+            apply_pcie_gen_override_with_upstream(
+                3,
+                PcieSpeed::Gen3,
+                4,
+                || 1,
+                |target| if target == 1 { -5 } else { 0 },
+                &mut br_fail_regs,
+                |_| {},
+            ),
+            Err(LegacyBifError {
+                status: NvStatus(0x65),
+                cleanup_status: Some(NvStatus(0x56)),
+            })
+        );
+        assert_eq!(br_fail_regs.lcs2 & 0xf, 1);
+        assert_eq!(br_fail_regs.retrains, 2);
+        assert_eq!(br_fail_regs.recovery_training_polls, 0);
     }
 }
