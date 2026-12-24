@@ -10299,6 +10299,16 @@ impl LiveEngine {
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
         let disabled = self.ccsr_set_checked(channel, false);
         let mut preempted = self.preempt_group_checked(gpu, group);
+        // nvidia-uvm drops the mappings of the channel after this call, so a grid that did not end
+        // has to leave the engine here. `0x2640`: the group on the graphics engine.
+        if preempted == status::TIMEOUT
+            && self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107)
+        {
+            let resident = self.rd32(0x2640) & 0x1fff == 0x1000 | (group & 0xfff);
+            if self.rc_reset_gm107_gr(false, Some(&|_| resident)) {
+                preempted = self.preempt_group_checked(gpu, group);
+            }
+        }
         if disabled == status::OK && preempted == status::OK {
             self.drain_pending_promote_rollbacks();
             // Every access checked: a WFI pointer write or flush that failed is no stop.
