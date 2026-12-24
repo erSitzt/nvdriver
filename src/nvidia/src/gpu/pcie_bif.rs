@@ -660,6 +660,10 @@ fn trigger_pascal_xp_link_change<R: RegisterIo>(
                             if let Err(err) = recover {
                                 update_cleanup_err(&mut cleanup_err, err);
                             }
+                        } else if let Err(err) =
+                            restore_xp_cfg0_rate_idle(io, settled_rate, orig_width_bits)
+                        {
+                            update_cleanup_err(&mut cleanup_err, err);
                         }
                     } else if let Err(err) =
                         restore_xp_cfg0_rate_idle(io, settled_rate, orig_width_bits)
@@ -3597,11 +3601,13 @@ mod tests {
                     NV_XVE_LINK_CONTROL_STATUS => {
                         self.lcs_reads += 1;
                         // Read 1 is initial `poll_settled_link_speed` (Gen1).
-                        // Read 2 is inside `trigger_pascal_xp_link_change`: simulate link
-                        // training transiently active with a spurious Gen2 speed, then clear
-                        // back to Gen1 on Read 3.
-                        if self.lcs_reads == 2 {
-                            (16 << 20) | (2 << 16) | LINK_STATUS_TRAINING_BIT
+                        // Read 2 is the pre-CFG0 `poll_settled_link_speed` refresh (Gen1).
+                        // Read 3 is `poll_link_training_clear` inside `trigger_pascal_xp_link_change`
+                        // (after `NV_XVE_PRIV_XV_0` |= 0x180): simulate link training transiently
+                        // active with a spurious Gen2 x8 state, then clear back to Gen1 x16 on Read 4.
+                        if self.lcs_reads == 3 {
+                            assert_eq!(self.regs[5] & 0x180, 0x180);
+                            (8 << 20) | (2 << 16) | LINK_STATUS_TRAINING_BIT
                         } else {
                             self.regs[0]
                         }
@@ -3638,6 +3644,8 @@ mod tests {
                             self.xp_triggers += 1;
                             self.regs[9] = value & !0x1f;
                             if self.xp_triggers <= 11 {
+                                // Forward attempts must use settled x16 width, not spurious x8 from Read 3.
+                                assert_eq!(value & 0x0070_0000, pascal_lane_width_bits(16));
                                 // Partial promotion to Gen2 during Gen3 attempts.
                                 self.regs[0] = (16 << 20) | (2 << 16);
                             } else {
@@ -4040,8 +4048,14 @@ mod tests {
             })
         );
         // Only the 11 forward attempts ran; recovery skipped the 12th XP trigger because
-        // `orig_lcs2` restoration failed.
+        // `orig_lcs2` restoration failed, while still normalizing idle CFG0 to the settled Gen2 rate.
         assert_eq!(mock.xp_triggers, 11);
+        assert_eq!(
+            mock.cfg0 & 0x000c_0000,
+            pascal_link_rate_bits(PcieSpeed::Gen2)
+        );
+        assert_eq!(mock.cfg0 & 0x0070_0000, 0);
+        assert_eq!(mock.cfg0 & 0x1f, 0);
         assert_eq!(bridge_tls, 1);
     }
 
