@@ -34,6 +34,7 @@ use nv_rs_core::gpu::evo_v0205::{
 use nv_rs_core::gpu::registers::RegisterIo;
 
 unsafe extern "C" {
+    fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_pci_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_get(pci: *mut c_void) -> bool;
@@ -440,10 +441,10 @@ unsafe fn setup_maxwell_bar1(
         let max_vram_bar1 = vram_floor & !0x00ff_ffff;
         let mapped = bar1_size.min(MAX_BAR1_IDENTITY_BYTES).min(max_vram_bar1);
         if vram_bytes < 0x0400_0000 || mapped < 0x0200_0000 {
-            return;
+            { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
         }
         let Ok(mut mmu_ctrl) = rd32_valid(pci, REG_PFB_PRI_MMU_CTRL) else {
-            return;
+            { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
         };
         // On Maxwell2 (`GM20x`), enable `NV_PFB_PRI_MMU_CTRL[11]` (`0x800`,
         // `USE_PDB_BIG_PAGE_SIZE`) so per-VAS big page size comes from `RAMIN+0x200[11]`
@@ -451,10 +452,10 @@ unsafe fn setup_maxwell_bar1(
         // (`GM10x`), bit 11 does not exist and global bit 0 governs all V1 VASes.
         if is_gm20x && (mmu_ctrl & 0x800) == 0 {
             if wr32_checked(pci, REG_PFB_PRI_MMU_CTRL, mmu_ctrl | 0x800).is_err() {
-                return;
+                { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
             }
             let Ok(v) = rd32_valid(pci, REG_PFB_PRI_MMU_CTRL) else {
-                return;
+                { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
             };
             mmu_ctrl = v;
         }
@@ -478,12 +479,12 @@ unsafe fn setup_maxwell_bar1(
         let pt_base = base + 0x4000; // 16 KiB stride per PT (covers both 8K and 16K PTs)
 
         if pramin_zero_vram(pci, inst_phys, 0x2000).is_err() {
-            return;
+            { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
         }
 
         // Populate big-page PTs and PDEs using checked MMIO so any BAR0 fault aborts before bind.
         let Ok(saved_win) = rd32_valid(pci, REG_PBUS_BAR0_WINDOW) else {
-            return;
+            { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
         };
         let mut cur_win = u32::MAX;
         let mut pt_ok = true;
@@ -545,13 +546,13 @@ unsafe fn setup_maxwell_bar1(
         let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
             && rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_ok();
         if !pt_ok || !restore_ok {
-            return;
+            { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
         }
 
         // Write V1 instance block (+0x200..+0x20c).
         let inst_words = v1_inst_block_words(pdb_phys, mapped);
         if pramin_write_words(pci, inst_phys + 0x200, &inst_words).is_err() {
-            return;
+            { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
         }
 
         // Flush posted PRAMIN writes (PTEs, PDEs, and instance block) to VRAM via
@@ -569,12 +570,12 @@ unsafe fn setup_maxwell_bar1(
             }
         }
         if !flushed {
-            return;
+            { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
         }
 
         // Bind BAR1 instance block and poll NV_PBUS_BIND_STATUS (rejecting u32::MAX / 0xbad...).
         if wr32_checked(pci, REG_PBUS_BAR1_BLOCK, bar1_block_bind_vidmem(inst_phys)).is_err() {
-            return;
+            { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
         }
         let mut bind_ok = false;
         let mut tries = 0u32;
@@ -592,7 +593,7 @@ unsafe fn setup_maxwell_bar1(
                 rt.bar1_inst_phys = inst_phys;
                 rt.bar1_pdb_phys = pdb_phys;
             }
-            return;
+            { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
         }
 
         // Flush Maxwell MMU TLB for BAR1 PDB and require valid readback confirming DONE.
@@ -623,7 +624,7 @@ unsafe fn setup_maxwell_bar1(
                 rt.bar1_inst_phys = inst_phys;
                 rt.bar1_pdb_phys = pdb_phys;
             }
-            return;
+            { nv_rs_bringup_note(pci, 0x4d31_0901, line!()); return; }
         }
 
         rt.bar1_bound = true;
@@ -678,17 +679,17 @@ pub(crate) fn map_maxwell_bar1_userd(
         return Err(None);
     }
     unsafe {
-        let slot = slot_for_gpu_mut(gpu_id).ok_or(None)?;
+        let slot = slot_for_gpu_mut(gpu_id).ok_or_else(|| { unsafe { nv_rs_bringup_note(pci, 0x4d31_0902, line!()) }; None })?;
         if !slot.rt.bar1_bound || slot.rt.bar1_pdb_phys == 0 {
-            return Err(None);
+            nv_rs_bringup_note(pci, 0x4d31_0902, line!()); return Err(None);
         }
         let big_page_shift = if slot.bar1_big_page_shift == 16 { 16 } else { 17 };
         let page_bytes = 1u64 << big_page_shift;
         let pde_span: u64 = 1u64 << (big_page_shift + 10);
         let va_base =
-            maxwell_userd_bar1_va(slot.bar1_identity_bytes, bytes, pde_span).ok_or(None)?;
+            maxwell_userd_bar1_va(slot.bar1_identity_bytes, bytes, pde_span).ok_or_else(|| { unsafe { nv_rs_bringup_note(pci, 0x4d31_0902, line!()) }; None })?;
         if (userd_vram_phys & (page_bytes - 1)) != 0 || (bytes & (page_bytes - 1)) != 0 {
-            return Err(None);
+            nv_rs_bringup_note(pci, 0x4d31_0902, line!()); return Err(None);
         }
         let pdb_phys = slot.rt.bar1_pdb_phys;
         let pt_base = pdb_phys + 0x3000;
@@ -735,7 +736,7 @@ pub(crate) fn map_maxwell_bar1_userd(
         let restore_ok = wr32_checked(pci, REG_PBUS_BAR0_WINDOW, saved_win).is_ok()
             && rd32_valid(pci, REG_PBUS_BAR0_WINDOW).is_ok();
         if !write_ok || !restore_ok {
-            return Err(wrote_any_pte.then_some(va_base));
+            nv_rs_bringup_note(pci, 0x4d31_0902, line!()); return Err(wrote_any_pte.then_some(va_base));
         }
 
         // Flush FB and verify completion before invalidating BAR1 PDB TLB.
@@ -748,7 +749,7 @@ pub(crate) fn map_maxwell_bar1_userd(
             }
         }
         if !flushed {
-            return Err(Some(va_base));
+            nv_rs_bringup_note(pci, 0x4d31_0902, line!()); return Err(Some(va_base));
         }
         wr32_checked(
             pci,
@@ -769,7 +770,7 @@ pub(crate) fn map_maxwell_bar1_userd(
             }
         }
         if !inv_done {
-            return Err(Some(va_base));
+            nv_rs_bringup_note(pci, 0x4d31_0902, line!()); return Err(Some(va_base));
         }
         Ok(va_base)
     }
@@ -1520,14 +1521,14 @@ pub(crate) unsafe fn configure_maxwell_bar1_only(
 ) -> bool {
     unsafe {
         if pci.is_null() {
-            return false;
+            { nv_rs_bringup_note(pci, 0x4d31_0903, line!()); return false; }
         }
         let arch = (boot0 >> 20) & 0x1ff;
-        if !(0x120..=0x12f).contains(&arch) {
-            return false;
+        if arch != 0x117 && !(0x120..=0x12f).contains(&arch) {
+            { nv_rs_bringup_note(pci, 0x4d31_0903, line!()); return false; }
         }
         let Some(slot) = alloc_slot_for_gpu_mut(gpu_id) else {
-            return false;
+            { nv_rs_bringup_note(pci, 0x4d31_0903, line!()); return false; }
         };
         if slot.owner_gpu_id == Some(gpu_id) {
             if slot.pci == pci && slot.rt.bar1_bound && slot.bar1_identity_bytes != 0 {
@@ -1541,7 +1542,7 @@ pub(crate) unsafe fn configure_maxwell_bar1_only(
                 } else {
                     unregister_slot(slot, gpu_id);
                     if slot.owner_gpu_id.is_some() {
-                        return false;
+                        { nv_rs_bringup_note(pci, 0x4d31_0903, line!()); return false; }
                     }
                 }
             } else if !old_pci.is_null()
@@ -1553,14 +1554,14 @@ pub(crate) unsafe fn configure_maxwell_bar1_only(
             {
                 unregister_slot(slot, gpu_id);
                 if slot.owner_gpu_id.is_some() {
-                    return false;
+                    { nv_rs_bringup_note(pci, 0x4d31_0903, line!()); return false; }
                 }
             }
             if slot.owner_gpu_id == Some(gpu_id) && slot.pci.is_null() {
                 if slot.rt.has_any_channel() || slot.quiesce_pending {
                     if !quiesce_all_evo_channels(pci) {
                         slot.quiesce_pending = true;
-                        return false;
+                        { nv_rs_bringup_note(pci, 0x4d31_0903, line!()); return false; }
                     }
                     slot.quiesce_pending = false;
                 }
@@ -1568,7 +1569,7 @@ pub(crate) unsafe fn configure_maxwell_bar1_only(
                     slot.bar1_identity_bytes = 0;
                     publish_slot_bar1(slot);
                     if !unbind_maxwell_bar1_checked(pci) {
-                        return false;
+                        { nv_rs_bringup_note(pci, 0x4d31_0903, line!()); return false; }
                     }
                 }
                 clear_evo_disp_objects(gpu_id);
@@ -1583,7 +1584,7 @@ pub(crate) unsafe fn configure_maxwell_bar1_only(
         }
         if slot.pci != pci {
             if !nv_rs_pci_get(pci) {
-                return false;
+                { nv_rs_bringup_note(pci, 0x4d31_0903, line!()); return false; }
             }
             slot.pci = pci;
         }
@@ -1602,7 +1603,7 @@ pub(crate) unsafe fn configure_maxwell_bar1_only(
             &mut slot.bar1_big_page_shift,
             vram_bytes,
             bar1_size,
-            true,
+            arch != 0x117,
         );
         if slot.rt.bar1_bound && slot.bar1_identity_bytes != 0 {
             publish_slot_bar1(slot);

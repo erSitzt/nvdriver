@@ -4791,6 +4791,8 @@ mod tests {
         assert_eq!(
             pre_gsp_boot::extract_gm107_fecs_images(&empty_region),
             Err(pre_gsp_boot::Gm107FecsError::NetlistInvalid)
+        );
+    }
 
     #[test]
     fn gm200_mmu_v1_tlb_invalidate_targets_pdb_without_pascal_ack_bits() {
@@ -5639,7 +5641,10 @@ mod tests {
         assert!(
             extractor.contains("0x1147e08"),
             "extract_gv100_firmware.py must include GM107 GR netlist descriptor 0x1147e08 in gm20x.fw"
+        );
+    }
 
+    #[test]
     fn fecs_watchdog_and_ctx_size_queries_clear_ctxsw_mailbox_0x409800() {
         let wd = pre_gsp_boot::fecs_set_watchdog_timeout_mmio(0x3fff_ffff);
         assert_eq!(

@@ -14525,7 +14525,8 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         added_gsp_gpu = nv_rs_wb_ho_track_gpu_node_locked(node, desc->boot0);
         /* GM200 maps BAR1 USERD in the top 16 MiB slot of evo_display's BAR1 page tables
          * without taking over the identity window (actual va_base published on activation). */
-        node->maxwell_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x120;
+        node->maxwell_userd_gpu = (desc->boot0 >> 20 & 0x1ff) == 0x117 ||
+                                 (desc->boot0 >> 20 & 0x1ff) == 0x120;
         node->userd_va_base = node->pascal_userd_gpu ? 0x200000ULL : 0ULL;
         node->userd_runtime_live = false;
         node->userd_pm_lost = false;

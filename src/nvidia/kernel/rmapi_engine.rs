@@ -749,7 +749,9 @@ impl LiveIrqContext {
                 }
                 if (pmc & PMC_BIT_PFIFO) != 0 {
                     let mut pbdma_ok = true;
-                    for p in 0..3u32 {
+                    let pbdmas = rd(&mut io, 0x204);
+                    let pbdmas = if is_pri_fault_word(pbdmas) { 3 } else { pbdmas.count_ones().min(3) };
+                    for p in 0..pbdmas {
                         let base = 0x4_0000 + p * 0x2000;
                         let idx = p as usize;
                         let _fault_guard = self.lock_mmu_fault();
@@ -3324,7 +3326,12 @@ impl LiveEngine {
             // Clear pending PFIFO/PBDMA/PGRAPH state and enable only PBDMA SW_METHOD + PGRAPH.
             self.pci_write32_checked(0x2100, u32::MAX)?;
             self.pci_write32_checked(0x2140, 0x3000_0100)?; // NV_PFIFO_INTR_EN_0: PBDMA_INTR | MMU_FAULT | SCHED_ERROR
-            for p in 0..3u64 {
+            // `0x204` is the mask of present PBDMAs: 0x3 on GM107, 0x7 on GM200.
+            let pbdmas = self.pci_read32_checked(0x204)?;
+            if is_pri_fault_word(pbdmas) {
+                return Err(status::INVALID_STATE);
+            }
+            for p in 0..u64::from(pbdmas.count_ones().min(3)) {
                 let base = 0x4_0000 + p * 0x2000;
                 // `_nv027979rm`: clear PBDMA INTR_STALL bit 11 (`ACQUIRE`) before arming.
                 let stall = self.pci_read32_checked(base + 0x13c)?;
@@ -10540,6 +10547,7 @@ impl LiveEngine {
                     pbdma_ok = false;
                     0
                 }
+                Ok(config) if self.arch_mode.is_maxwell() => config.count_ones(),
                 Ok(config) => (config & 0xff).min(nv_rs_core::fifo::init::MAX_PBDMAS),
             },
         };
@@ -11211,6 +11219,11 @@ impl LiveEngine {
     #[inline(never)]
     pub fn init_maxwell_userd_bar1(&mut self) -> Result<(), i32> {
         use nv_rs_core::fifo::load::BAR1_USERD_BASE;
+        let tp = self.pci;
+        let tl = |line: u32, e: i32| {
+            unsafe { nv_rs_bringup_note(tp, 0x4d31_0900, line) };
+            e
+        };
 
         if !self.active || self.pci.is_null() || !self.arch_mode.is_maxwell() {
             return Ok(());
@@ -11221,21 +11234,21 @@ impl LiveEngine {
         let bytes = (u64::from(self.num_channels) * nv_rs_core::fifo::USERD_BYTES as u64)
             .next_multiple_of(0x2_0000);
         if bytes == 0 || bytes > 0x0040_0000 {
-            return Err(-22);
+            return Err(tl(line!(), -22));
         }
         let prev_cursor = self.vram_cursor;
-        let data = self.alloc_vram(bytes, 0x2_0000).ok_or(-12)?;
+        let data = self.alloc_vram(bytes, 0x2_0000).ok_or_else(|| tl(line!(), -12))?;
         if self.pramin_zero_checked(data, bytes).is_err() || self.flush_bus_checked().is_err() {
             if self.vram_cursor == data {
                 self.vram_cursor = prev_cursor;
             }
-            return Err(-5);
+            return Err(tl(line!(), -5));
         }
         let Some(previous_userd) = self.read_pri_register(BAR1_USERD_BASE) else {
             if self.vram_cursor == data {
                 self.vram_cursor = prev_cursor;
             }
-            return Err(-5);
+            return Err(tl(line!(), -5));
         };
         let va_base = match crate::evo_display::map_maxwell_bar1_userd(
             self.gpu_id,
@@ -11249,7 +11262,7 @@ impl LiveEngine {
                     if self.vram_cursor == data {
                         self.vram_cursor = prev_cursor;
                     }
-                    return Err(-5);
+                    return Err(tl(line!(), -5));
                 };
                 // Record retirement ownership so teardown does not report retired while
                 // EVO still retains an unconfirmed BAR1 binding for these PTEs.
@@ -11264,7 +11277,7 @@ impl LiveEngine {
                     keep_bar1_block: true,
                     ready: false,
                 });
-                return Err(-5);
+                return Err(tl(line!(), -5));
             }
         };
         let userd = (1u32 << 28) | ((va_base >> 12) as u32 & 0x0fff_ffff);
@@ -11290,18 +11303,18 @@ impl LiveEngine {
             .pci_read32_checked(0x8_8014)
             .ok()
             .filter(|&v| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v))
-            .ok_or(-5)?;
+            .ok_or_else(|| tl(line!(), -5))?;
         let bar1_hi = self
             .pci_read32_checked(0x8_8018)
             .ok()
             .filter(|&v| !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v))
-            .ok_or(-5)?;
+            .ok_or_else(|| tl(line!(), -5))?;
         let bif_bar1 = (bar1_lo >> 26) | ((bar1_hi & 0xff) << 6);
-        self.pci_write32_checked(0x12d0, bif_bar1).map_err(|_| -5)?;
+        self.pci_write32_checked(0x12d0, bif_bar1).map_err(|_| tl(line!(), -5))?;
         // Enable PFIFO scheduler (`0x2630 = 0`) with a checked write before publishing USERD
         // readiness, then clear pending PFIFO/PBDMA status and configure standard timeouts.
         self.pci_write32_checked(SCHED_DISABLE_REG, 0)
-            .map_err(|_| -5)?;
+            .map_err(|_| tl(line!(), -5))?;
         self.wr32(0x2100, u32::MAX);
         let fb_to = self.rd32(0x2a04);
         if fb_to != u32::MAX && (fb_to >> 20) != 0xbad {
@@ -11311,7 +11324,7 @@ impl LiveEngine {
         // (`0x2a0c`) to max period (`0xffff_ffff`, ~2.1s at HOSTCLK) rather than `0x803f_ffff`
         // (~4ms at 1 GHz) so busy multi-client 3D frames do not trip `SCHED_ERROR_CTXSW_TIMEOUT`.
         self.pci_write32_checked(0x2a0c, 0xffff_ffff)
-            .map_err(|_| -5)?;
+            .map_err(|_| tl(line!(), -5))?;
         for pbdma in 0..3u64 {
             let base = 0x4_0000 + pbdma * 0x2000;
             let cfg = self.rd32(base + 0x13c);
@@ -11328,7 +11341,7 @@ impl LiveEngine {
             .is_err()
             || self.read_pri_register(BAR1_USERD_BASE) != Some(userd)
         {
-            return Err(-5);
+            return Err(tl(line!(), -5));
         }
         // Program Maxwell MMU debug dummy read/write buffers (`0x100cc4`/`0x100cc8`/`0x100ccc`,
         // `_nv045270rm` / `_nv045794rm`) to two separate zeroed 128 KiB-aligned VRAM buffers
@@ -11336,27 +11349,36 @@ impl LiveEngine {
         // (`0x4188b0/b4/b8`), clearing any stale sysmem dummy address without straddling the
         // top-of-VRAM guard.
         {
-            let wr_buf = self.alloc_vram(0x2_0000, 0x2_0000).ok_or(-5)?;
-            let rd_buf = self.alloc_vram(0x2_0000, 0x2_0000).ok_or(-5)?;
-            self.pramin_zero_checked(wr_buf, 0x2_0000).map_err(|_| -5)?;
-            self.pramin_zero_checked(rd_buf, 0x2_0000).map_err(|_| -5)?;
-            let old_ctrl = self.read_pri_register(0x10_0cc4).ok_or(-5)?;
-            let new_ctrl = (old_ctrl & !0x0006_0000) | 0x0004_0000;
+            let wr_buf = self.alloc_vram(0x2_0000, 0x2_0000).ok_or_else(|| tl(line!(), -5))?;
+            let rd_buf = self.alloc_vram(0x2_0000, 0x2_0000).ok_or_else(|| tl(line!(), -5))?;
+            self.pramin_zero_checked(wr_buf, 0x2_0000).map_err(|_| tl(line!(), -5))?;
+            self.pramin_zero_checked(rd_buf, 0x2_0000).map_err(|_| tl(line!(), -5))?;
+            // GM107 has no `0x100cc4`/`0x4188b0` (PRI error on read; nouveau does not use them either).
+            let new_ctrl = if self.pdb_has_big_page_bit() {
+                let old = self.read_pri_register(0x10_0cc4).ok_or_else(|| tl(line!(), -5))?;
+                Some((old & !0x0006_0000) | 0x0004_0000)
+            } else {
+                None
+            };
             let wr_val = ((wr_buf >> 12) as u32) << 4;
             let rd_val = ((rd_buf >> 12) as u32) << 4;
-            self.pci_write32_checked(0x10_0cc4, new_ctrl)
-                .map_err(|_| -5)?;
+            if let Some(ctrl) = new_ctrl {
+                self.pci_write32_checked(0x10_0cc4, ctrl)
+                    .map_err(|_| tl(line!(), -5))?;
+            }
             self.pci_write32_checked(0x10_0cc8, wr_val)
-                .map_err(|_| -5)?;
+                .map_err(|_| tl(line!(), -5))?;
             self.pci_write32_checked(0x10_0ccc, rd_val)
-                .map_err(|_| -5)?;
-            self.pci_write32_checked(0x41_88b0, new_ctrl)
-                .map_err(|_| -5)?;
+                .map_err(|_| tl(line!(), -5))?;
+            if let Some(ctrl) = new_ctrl {
+                self.pci_write32_checked(0x41_88b0, ctrl)
+                    .map_err(|_| tl(line!(), -5))?;
+            }
             self.pci_write32_checked(0x41_88b4, wr_val)
-                .map_err(|_| -5)?;
+                .map_err(|_| tl(line!(), -5))?;
             self.pci_write32_checked(0x41_88b8, rd_val)
-                .map_err(|_| -5)?;
-            self.flush_bus_checked().map_err(|_| -5)?;
+                .map_err(|_| tl(line!(), -5))?;
+            self.flush_bus_checked().map_err(|_| tl(line!(), -5))?;
         }
         // Program persistent 4 KiB coherent DMA page into `NV_PFB_NISO_FLUSH_SYSMEM_ADDR`
         // (`0x100c10`, `kmemsysProgramSysmemFlushBuffer_GM107`) so GPU `SYS_MEMBAR` flushes
@@ -11373,7 +11395,7 @@ impl LiveEngine {
                 if !cpu.is_null() || !dev.is_null() {
                     unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
                 }
-                return Err(-12);
+                return Err(tl(line!(), -12));
             }
             let reg_val = (phys >> 8) as u32;
             self.sysmem_flush_phys = phys;
@@ -11391,13 +11413,13 @@ impl LiveEngine {
                     self.sysmem_flush_dev = core::ptr::null_mut();
                     unsafe { nv_rs_uvm_free_fault_ring(dev, cpu, phys) };
                 }
-                return Err(-5);
+                return Err(tl(line!(), -5));
             }
         }
         if let Some(binding) = &mut self.pascal_userd_bar1 {
             binding.ready = true;
         }
-        self.arm_maxwell_irq()?;
+        self.arm_maxwell_irq().map_err(|e| tl(line!(), e))?;
         Ok(())
     }
 
@@ -16414,7 +16436,7 @@ impl Engine for LiveEngine {
     fn pascal_userd_slot(&self, _gpu: u32, channel: u32) -> Result<Option<(u64, u64)>, NvStatus> {
         if !matches!(
             self.arch_mode,
-            EngineArchMode::Maxwell(ChipId::Gm200)
+            EngineArchMode::Maxwell(ChipId::Gm107 | ChipId::Gm200)
                 | EngineArchMode::Pascal(ChipId::Gp100 | ChipId::Gp104)
         ) {
             return Ok(None);
@@ -16779,6 +16801,30 @@ impl Engine for LiveEngine {
         {
             let mut io = self.scrub_ce_io(None);
             let _ = nv_rs_core::gpu::gv100_ce_scrub::retry_pending_sched_restore(&mut io, runlist);
+        }
+        if self.arch_mode.is_maxwell() {
+            // TEST ONLY
+            let regs = [
+                0x2284 + 8 * u64::from(runlist), 0x2100, 0x252c, 0x254c, 0x2254, 0x2630, 0x12d0, 0x1704, 0x1714,
+                0x100c80, 0x200, 0x204, 0x2640, 0x2648, 0x259c,
+            ];
+            unsafe { nv_rs_bringup_note(self.pci, 0x4d31_0800, st.0 | runlist << 16 | self.runlist_entries << 24) };
+            for (i, reg) in regs.into_iter().enumerate() {
+                let v = self.rd32(reg);
+                unsafe { nv_rs_bringup_note(self.pci, 0x4d31_0810 + i as u32, v) };
+            }
+            for i in 0..(u64::from(self.runlist_entries) * 2).min(8) {
+                let v = self.pramin_read32(buf + 4 * i);
+                unsafe { nv_rs_bringup_note(self.pci, 0x4d31_0820 + i as u32, v) };
+                if i % 2 == 0 && v & 0x2000 == 0 {
+                    let c = 0x80_0000 + 8 * u64::from(v & 0xfff);
+                    let (a, b) = (self.rd32(c), self.rd32(c + 4));
+                    unsafe {
+                        nv_rs_bringup_note(self.pci, 0x4d31_0840 + i as u32, a);
+                        nv_rs_bringup_note(self.pci, 0x4d31_0841 + i as u32, b);
+                    }
+                }
+            }
         }
         if st == status::TIMEOUT && self.arch_mode.is_pascal() {
             let pending = self.rd32(0x2284u64 + 8 * u64::from(runlist));
