@@ -6672,10 +6672,10 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     );
 
     // 8. NV_ESC_RM_MAP_MEMORY_DMA through a ContextDma with nonzero offset maps `eff_offset`.
-    struct RecordVramMap(Vec<(u64, u64, u64, u8)>);
+    struct RecordVramMap(Vec<(u64, u64, u64, u8)>, bool);
     impl crate::rmapi::channel::Engine for RecordVramMap {
         fn present(&self, _: u32) -> bool {
-            false
+            self.1
         }
         fn kernel_ids(&mut self, _: u32) -> crate::rmapi::channel::KernelIds {
             crate::rmapi::channel::KernelIds {
@@ -6880,7 +6880,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
     map_dma[0x0c..0x10].copy_from_slice(&ctx_h.to_le_bytes()); // hMemory (ContextDma @ +0x1000)
     map_dma[0x10..0x18].copy_from_slice(&0x2000u64.to_le_bytes()); // mem_offset = 0x2000
     map_dma[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes()); // length = 0x1000
-    let mut eng = RecordVramMap(Vec::new());
+    let mut eng = RecordVramMap(Vec::new(), false);
     let mut writes = UserWrites::default();
     let map_call = Call {
         caller: c,
@@ -7035,6 +7035,61 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         eng.0,
         std::vec![(r1.base, base_phys + 0x3000, 0x1000, 0x0f)]
     );
+
+    // 10. On a live Maxwell engine (GM200), NV_ESC_RM_MAP_MEMORY_DMA must reject fixed VA
+    //     mappings inside the kernel context-buffer window [0xf0_0000_0000, 0xff_ffff_ffff]
+    //     while allowing mappings outside that window.
+    if let Some(f) = node.gpus.facts_mut(gpu_id) {
+        *f = GpuFacts::new(0x1200_00a1, 0x17c8_10de, 0x17c8_10de, 0xa1);
+    }
+    if let Some(m) = node.classes.memory.find_mut(cl, mem_h) {
+        if let memory::Backing::Video { pte_kind, .. } = &mut m.backing {
+            *pte_kind = 0xfe;
+        }
+    }
+    let dyn_virt_h = 0x5000_0099u32;
+    let mut dyn_virt_p = [0u8; 32];
+    dyn_virt_p[0x00..0x08].copy_from_slice(&0x0000_00ff_ffff_ffffu64.to_le_bytes());
+    assert_eq!(
+        alloc_obj(&mut node, c, cl, dev, dyn_virt_h, 0x0070, &dyn_virt_p),
+        status::OK.0
+    );
+    eng.1 = true;
+    eng.0.clear();
+    let mut gm200_kctx_map = [0u8; 64];
+    gm200_kctx_map[0x00..0x04].copy_from_slice(&cl.to_le_bytes());
+    gm200_kctx_map[0x04..0x08].copy_from_slice(&dev.to_le_bytes());
+    gm200_kctx_map[0x08..0x0c].copy_from_slice(&dyn_virt_h.to_le_bytes());
+    gm200_kctx_map[0x0c..0x10].copy_from_slice(&mem_h.to_le_bytes());
+    gm200_kctx_map[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    gm200_kctx_map[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // FLAG_DMA_OFFSET_FIXED
+    gm200_kctx_map[0x30..0x38].copy_from_slice(&0x0000_00f0_0000_6000u64.to_le_bytes());
+    let rc_kctx = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut gm200_kctx_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        (rc_kctx, word(&gm200_kctx_map, 0x38)),
+        (0, status::INVALID_ARGUMENT.0)
+    );
+    assert!(eng.0.is_empty());
+
+    gm200_kctx_map[0x30..0x38].copy_from_slice(&0x0000_0010_0000_0000u64.to_le_bytes());
+    let rc_ok = node.execute_full(
+        &mut crate::rmapi::memory::NoOs,
+        &mut eng,
+        &map_call,
+        &mut gm200_kctx_map,
+        &mut [],
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!((rc_ok, word(&gm200_kctx_map, 0x38)), (0, status::OK.0));
 }
 
 #[test]
@@ -11455,6 +11510,64 @@ fn check_semsurf_busy_retry(monitored: bool) {
     assert_eq!(node.classes.read_semsurf_value(&rec, 0, &mut os), Ok(5));
     let _ = node.classes.poll_semsurf_waiters(None, &mut os, &mut fired);
     assert!(!node.classes.has_semsurf_waiters());
+
+    // Writing a 32-bit semaphore value `>= 2^32` below `maxSubmitted` cannot be
+    // represented by `(sem32, maxSubmitted)`: `OsMemory::semsurf_write_32` returns
+    // `INVALID_ARGUMENT` (mapped by `write_semsurf_value` to `INVALID_STATE`)
+    // without clobbering the stored value, while a value `< 2^32` below succeeds.
+    assert_eq!(
+        node.classes
+            .write_semsurf_value(&rec, 0, 0x2_0000_0000, &mut os),
+        Ok(())
+    );
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut os),
+        Ok(0x2_0000_0000)
+    );
+    assert_eq!(
+        node.classes.write_semsurf_value(&rec, 0, 1, &mut os),
+        Err(status::INVALID_STATE)
+    );
+    assert_eq!(
+        node.classes
+            .write_semsurf_value(&rec, 0, 0x1_0000_0000, &mut os),
+        Err(status::INVALID_STATE)
+    );
+    {
+        let sem_mem = node.classes.memory.find(0, rec.sem_pin).unwrap();
+        let crate::rmapi::memory::Backing::System { pages, .. } = sem_mem.backing else {
+            panic!("expected system backing");
+        };
+        assert_eq!(
+            os.semsurf_write_32(sem_mem.gpu, pages, 0, sem_mem.gpu, pages, 0x18, 1),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            os.semsurf_write_32(
+                sem_mem.gpu,
+                pages,
+                0,
+                sem_mem.gpu,
+                pages,
+                0x18,
+                0x1_0000_0000
+            ),
+            status::INVALID_ARGUMENT
+        );
+    }
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut os),
+        Ok(0x2_0000_0000)
+    );
+    assert_eq!(
+        node.classes
+            .write_semsurf_value(&rec, 0, 0x1_0000_0001, &mut os),
+        Ok(())
+    );
+    assert_eq!(
+        node.classes.read_semsurf_value(&rec, 0, &mut os),
+        Ok(0x1_0000_0001)
+    );
 }
 
 #[test]
@@ -27075,6 +27188,7 @@ mod pr10_tests {
             let f = node.gpus.facts_mut(id0).unwrap();
             f.pci_device_id = 0x1dba_10de;
             f.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+            f.attach_registers_loaded = true;
             f.video = Some(crate::rmapi::memory::VideoRegion {
                 base: 0,
                 last: 0x0fff_ffff,
@@ -27093,6 +27207,7 @@ mod pr10_tests {
         {
             let f = node.gpus.facts_mut(id1).unwrap();
             f.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
+            f.attach_registers_loaded = true;
             assert!(!f.uses_gsp_rm());
             assert!(!f.allows_display_rm_objects());
         }
@@ -27312,12 +27427,14 @@ mod pr10_tests {
             status::NOT_SUPPORTED.0
         );
 
-        // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
-        // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
-        // cached without rereading.
+        // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2), when only
+        // `display_fuse` was cached without running the full attach sweep (minor 3), or when
+        // `display_fuse` cached a PRI fault word (minor 4), while valid completed sweeps
+        // (minors 0 and 1) stay cached without rereading.
         assert!(!node.gpu_needs_attach_registers(0));
         assert!(!node.gpu_needs_attach_registers(1));
         assert!(node.gpu_needs_attach_registers(2));
+        assert!(node.gpu_needs_attach_registers(3));
         assert!(node.gpu_needs_attach_registers(4));
 
         // Pre-GSP class 0x79 (and 0x05->0x79) OS event under a BinaryApi display parent with an
