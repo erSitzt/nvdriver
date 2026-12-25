@@ -7518,7 +7518,8 @@ fn with_test_gmc_pci<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp)
     result
 }
 
-/// While this lives, the DMA of every PCI handle of the test adapter is revoked, at once or from `after_ms` on.
+/// While this lives, the DMA of every PCI handle of the test adapter is revoked, at once or from `after_ms` on. With
+/// `after_ms` the sleeps of the code under test do not move the clock: the thread counts host time.
 #[cfg(test)]
 struct TestDmaRevoked(Option<std::thread::JoinHandle<()>>);
 #[cfg(test)]
@@ -7534,7 +7535,15 @@ impl TestDmaRevoked {
         Self::set(true);
         Self(None)
     }
+    fn count_sleeps(count: bool) {
+        unsafe extern "C" {
+            fn fixture_clock_count_sleeps(count: bool);
+        }
+        // SAFETY: a switch of the single-threaded test adapter, set while no other thread runs its code
+        unsafe { fixture_clock_count_sleeps(count) };
+    }
     fn from(after_ms: u64) -> Self {
+        Self::count_sleeps(false);
         Self(Some(std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_millis(after_ms));
             Self::set(true);
@@ -7546,6 +7555,7 @@ impl Drop for TestDmaRevoked {
     fn drop(&mut self) {
         if let Some(thread) = self.0.take() {
             thread.join().unwrap();
+            Self::count_sleeps(true);
         }
         Self::set(false);
     }
