@@ -3578,6 +3578,22 @@ fn gm200_read_wpr1_locked(guard: &mut LockedGpuRegisters) -> Result<bool, i32> {
     Ok(wpr_lo <= wpr_hi && wpr_lo != 0)
 }
 
+/// [`gm200_acr_unload_verified`] with the pack of `fw`, in a frame of its own: the start function is close to the
+/// limit of 1024 bytes.
+#[inline(never)]
+fn gm200_acr_unload_loaded(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    fw: &Result<LoadedPack, crate::firmware_pack::Error>,
+    scratch: Option<&mut LegacyAcrScratch>,
+) -> Result<AcrUnloadOutcome, i32> {
+    let loaded = fw.as_ref().map_err(|_| -2)?;
+    let pack = loaded.pack().map_err(|_| -22)?;
+    // SAFETY: the callers hold no register lock here, as the start function did in place.
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    gm200_acr_unload_verified(pci, &mut guard, &pack, scratch)
+}
+
 #[inline(never)]
 fn gm200_acr_unload_verified(
     pci: *mut core::ffi::c_void,
@@ -6020,19 +6036,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         // Do not reset PMU via ACR unload while engine retirement is unconfirmed.
                         nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, (-16i32) as u32);
                     } else {
-                        let unload_res = match &legacy_fw {
-                            Ok(loaded) => match (loaded.pack(), lease.lock_register_io()) {
-                                (Ok(pack), Ok(mut g)) => gm200_acr_unload_verified(
-                                    pci,
-                                    &mut g,
-                                    &pack,
-                                    gm200_acr_scratch.as_mut(),
-                                ),
-                                (Err(_), _) => Err(-22),
-                                (_, Err(e)) => Err(e),
-                            },
-                            Err(_) => Err(-2),
-                        };
+                        let unload_res = gm200_acr_unload_loaded(lease, pci, &legacy_fw, gm200_acr_scratch.as_mut());
                         match unload_res {
                             Ok(AcrUnloadOutcome::Unlocked) => {
                                 nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, 0);
@@ -6216,19 +6220,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if let Err(ret_err) = retired {
                     nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_UNLOAD_ROLLBACK, ret_err as u32);
                 } else {
-                    let res = match &legacy_fw {
-                        Ok(loaded) => match (loaded.pack(), lease.lock_register_io()) {
-                            (Ok(pack), Ok(mut g)) => gm200_acr_unload_verified(
-                                pci,
-                                &mut g,
-                                &pack,
-                                gm200_acr_scratch.as_mut(),
-                            ),
-                            (Err(_), _) => Err(-22),
-                            (_, Err(e)) => Err(e),
-                        },
-                        Err(_) => Err(-2),
-                    };
+                    let res = gm200_acr_unload_loaded(lease, pci, &legacy_fw, gm200_acr_scratch.as_mut());
                     match res {
                         Ok(AcrUnloadOutcome::Unlocked) => {}
                         Ok(AcrUnloadOutcome::RemainsLockedDesktop) => {

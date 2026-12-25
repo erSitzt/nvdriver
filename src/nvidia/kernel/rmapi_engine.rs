@@ -17106,11 +17106,6 @@ impl Engine for LiveEngine {
                 self.flush_bus();
                 return st;
             }
-            if self.arch_mode.is_maxwell() {
-                let st = self.maxwell_wait_preempt(group, timeout_us);
-                self.flush_bus();
-                return st;
-            }
             let st = preempt_wait_loop(
                 timeout_us,
                 || match self.pci_read32_checked(TSG_PREEMPT_REG) {
