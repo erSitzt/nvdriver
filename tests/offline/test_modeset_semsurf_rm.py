@@ -3,10 +3,15 @@
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT / "tests/vm") not in sys.path:
+    sys.path.insert(0, str(ROOT / "tests/vm"))
+from cc_helper import cc_cmd, run_probe  # noqa: E402
+
 MODESET_C = ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 
@@ -79,7 +84,7 @@ class ModesetSemSurfRmTests(unittest.TestCase):
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
-typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, u32 status);
+typedef void (*nv_rs_kms_semsurf_cb_t)(void *ctx, int err);
 
 #define GFP_KERNEL 0
 #define U32_MAX 0xffffffffU
@@ -360,8 +365,8 @@ static u32 kms_rm_free_status(u32 h_client, u32 h_parent, u32 h_obj)
 
 static int cb_fired;
 static void *cb_ctx_seen;
-static u32 cb_status_seen;
-static void test_cb(void *ctx, u32 status) { cb_fired++; cb_ctx_seen = ctx; cb_status_seen = status; }
+static int cb_err_seen;
+static void test_cb(void *ctx, int err) { cb_fired++; cb_ctx_seen = ctx; cb_err_seen = err; }
 
 int main(void)
 {
@@ -386,7 +391,13 @@ int main(void)
     struct nv_rs_rm_kernel_cb_ex *kcb = (struct nv_rs_rm_kernel_cb_ex *)(uintptr_t)last_ctrl_words[3];
     assert(kcb && kcb->func == kms_semsurf_rm_callback_ex);
     kcb->func(kcb->arg, NULL, 0, 0, 0);
-    assert(cb_fired == 1 && cb_ctx_seen == (void *)0x1234);
+    assert(cb_fired == 1 && cb_ctx_seen == (void *)0x1234 && cb_err_seen == 0);
+
+    /* 1b. A status (NV_ERR_OPERATING_SYSTEM: the GPU went away) ends the wait with an error. */
+    assert(kms_semsurf_register_waiter(ss, 2, 43, test_cb, (void *)0x4321, &w) == 0);
+    kcb = (struct nv_rs_rm_kernel_cb_ex *)(uintptr_t)last_ctrl_words[3];
+    kcb->func(kcb->arg, NULL, 0, 0, 0x59U);
+    assert(cb_fired == 2 && cb_ctx_seen == (void *)0x4321 && cb_err_seen == -ENODEV);
 
     /* 2. REGISTER_WAITER -> NV_ERR_ALREADY_SIGNALLED (0x7b) returns 1 and frees waiter. */
     w = (void *)0xdead;
@@ -408,8 +419,8 @@ int main(void)
     kcb = (struct nv_rs_rm_kernel_cb_ex *)(uintptr_t)last_ctrl_words[3];
     next_ctrl_rc = 0x57U;
     assert(kms_semsurf_cancel_waiter(ss, w) == false);
-    kcb->func(kcb->arg, NULL, 0, 0, 0x59U);
-    assert(cb_fired == 2 && cb_ctx_seen == (void *)0x9999 && cb_status_seen == 0x59U);
+    kcb->func(kcb->arg, NULL, 0, 0, 0);
+    assert(cb_fired == 3 && cb_ctx_seen == (void *)0x9999 && cb_err_seen == 0);
 
     /* 5. SET_VALUE (0x00da0004) forwards to RM, kms_semsurf_read reads RM backing,
      *    and BUSY_RETRY maps to -EAGAIN. */
@@ -874,12 +885,12 @@ int main(void)
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "test_semsurf_rm"
             subprocess.run(
-                ["cc", "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
+                [*cc_cmd(), "-Wall", "-Werror", "-x", "c", "-", "-o", str(exe)],
                 input=harness,
                 text=True,
                 check=True,
             )
-            subprocess.run([str(exe)], check=True)
+            run_probe(exe, "modeset_semsurf_rm", cwd=tmp)
 
 
 if __name__ == "__main__":
