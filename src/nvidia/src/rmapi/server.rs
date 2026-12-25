@@ -3280,6 +3280,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_BUILD_VERSION_V2 => {
                 client::build_version_v2_with_version(params, version_store, negotiated_version)
             }
+            client::CMD_VGPU_GET_VGPU_VERSION => {
+                client::vgpu_version(params, version_store, negotiated_version)
+            }
             client::CMD_SYSTEM_CPU_INFO => client::system_cpu_info(system, params),
             client::CMD_FEATURES => client::features(system, params),
             client::CMD_ATTACHED_IDS => client::attached_ids(system, params),
@@ -3304,6 +3307,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
             client::CMD_P2P_CAPS_MATRIX => client::p2p_caps_matrix(system, params),
             client::CMD_RM_INSTANCE_ID => client::rm_instance_id(system, params),
+            client::CMD_GPU_GET_VIDEO_LINKS => client::video_links(system, params),
             client::CMD_DETACH_IDS => client::detach_ids(system, params),
             client::CMD_GET_PCI_INFO => client::get_pci_info(system, params),
             client::CMD_QUERY_DRAIN_STATE => client::query_drain_state(system, params),

@@ -2782,11 +2782,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                 #[cfg(not(nv_rs_edu_guest))]
                 let ch_lookup = match crate::rmapi_node::lookup_channel(user_client, user_channel) {
                     Ok(v) => Some(v),
-                    Err(st) => {
+                    Err(st)
+                        if st == NvStatus(0x65) || st == nv_rs_core::rmapi::status::NO_MEMORY =>
+                    {
                         let _ = iface.release_channel(h);
                         *retained_out = 0;
                         return st.0;
                     }
+                    Err(_) => None,
                 };
                 #[cfg(not(nv_rs_edu_guest))]
                 {

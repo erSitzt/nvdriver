@@ -3213,8 +3213,8 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
             .map(|index| node.gpu_attach_register(0, index))
             .collect();
         for (index, &register) in read.iter().enumerate() {
-            // Only GV100 has the Titan fuse.
-            if index == ATTACH_REGISTERS.len() - 1 && boot != 0x1400_00a1 {
+            // Only GV100 has the Titan fuse and the NVENC words.
+            if index >= ATTACH_REGISTERS.len() - 3 && boot != 0x1400_00a1 {
                 assert_eq!(register, None);
                 continue;
             }
@@ -3240,24 +3240,27 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
         assert_eq!(node.gpu_attach_register(0, ATTACH_REGISTERS.len()), None);
         assert_eq!(node.gpu_attach_register(1, 0), None);
     }
-    let attach = |boot: u32, word: u32| {
+    let attach_after = |earlier: i32, boot: u32, word: u32| {
         let mut node = open(boot);
-        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 40;
+        node.gpus.facts_mut(0xb300).unwrap().temp_celsius = earlier;
         let mut values = [0xbadf_5040; ATTACH_REGISTERS.len()];
         values[ATTACH_TEMPERATURE] = word;
         node.gpu_attach_registers(0, &values).unwrap();
         node.gpus.facts(0xb300).unwrap().temp_celsius
     };
+    let attach = |boot, word| attach_after(40, boot, word);
     // [O] GTX 750 Ti: stock read 0x200f8 = 0x20001bf0 (27.94 C); rounded down.
     assert_eq!(attach(0x1170_00a2, 0x2000_1bf0), 27, "GM107: 0x200f8");
     assert_eq!(attach(0x1340_00a1, 0x2000_1f08), 31, "GP104: 0x20460");
     assert_eq!(attach(0x1400_00a1, 0x1d), 29, "GV100: 0x20400");
     // No reading (a failed read is all ones, [O] GM107 0x20460 is 0xbadf5040, bits 30:29
-    // clear) is unknown (0), not the earlier value and not a low temperature.
-    assert_eq!(attach(0x1170_00a2, u32::MAX), 0);
-    assert_eq!(attach(0x1170_00a2, 0xbadf_5040), 0);
-    assert_eq!(attach(0x1170_00a2, 0x0000_1f08), 0);
-    assert_eq!(attach(0x1400_00a1, 0), 0);
+    // clear) is no low temperature: the earlier value stays, and without one it is unknown (0).
+    for earlier in [0, 40] {
+        assert_eq!(attach_after(earlier, 0x1170_00a2, u32::MAX), earlier);
+        assert_eq!(attach_after(earlier, 0x1170_00a2, 0xbadf_5040), earlier);
+        assert_eq!(attach_after(earlier, 0x1170_00a2, 0x0000_1f08), earlier);
+        assert_eq!(attach_after(earlier, 0x1400_00a1, 0), earlier);
+    }
     // Only a failed read of the temperature or of a branding register leaves the rest of the snapshot publishable.
     for index in 0..ATTACH_REGISTERS.len() {
         assert_eq!(
@@ -3326,7 +3329,9 @@ fn p100_pcie_gr_topology_uses_fuse_status() {
 /// A failed read (`0xbadxxxxx` or all ones) of an attach word gives no GPC, TPC, copy-engine or ECC state.
 /// The controls refuse, the next open reads again, and what a good read gave stays.
 mod failed_attach_reads {
-    use super::super::node::ATTACH_REGISTERS;
+    use super::super::node::{
+        ATTACH_FB, ATTACH_NVENC, ATTACH_REGISTERS, ATTACH_TEMPERATURE, ATTACH_VGX_FUSE,
+    };
     use super::*;
 
     type Words = [u32; ATTACH_REGISTERS.len()];
@@ -3475,6 +3480,7 @@ mod failed_attach_reads {
             let (mut node, ..) = open(chip);
             let mut words = [0xbadf_1100; ATTACH_REGISTERS.len()];
             words[..13].copy_from_slice(&v100_words()[..13]);
+            words[ECC..].fill(0);
             words[GPCS..TPC_FUSE].copy_from_slice(&[count, tpcs, off]);
             let used = |gpc: &u32| off >> gpc & 1 == 0;
             for gpc in (0..count).filter(used) {
@@ -3484,6 +3490,10 @@ mod failed_attach_reads {
             let (first, last) = ((0..count).find(used), (0..count).rfind(used));
             let (first, last) = (first.unwrap(), last.unwrap());
             words[TPC_FUSE + last as usize] = (1 << tpcs) - 1;
+            words[ATTACH_VGX_FUSE] = 0;
+            if chip == V100 {
+                words[ATTACH_NVENC..].fill(0);
+            }
             node.gpu_attach_registers(0, &words).unwrap();
             let fs = facts(&node).gr_fs.expect("no used word failed");
             assert_eq!(fs.gpc_mask, ((1 << count) - 1) & !off, "{chip:x?}");
@@ -3511,6 +3521,417 @@ mod failed_attach_reads {
         node.gpus.facts_mut(0xb300).unwrap().ce = CeState::Invalidated;
         node.gpu_attach_registers(0, &v100_words()).unwrap();
         assert_eq!(facts(&node).ce, CeState::Invalidated);
+    }
+
+    /// The other facts are published, and the next open reads the VGX fuse and the NVENC words again.
+    #[test]
+    fn of_the_vgx_fuse_and_the_nvenc_words_are_read_again() {
+        for word in [ATTACH_VGX_FUSE, ATTACH_NVENC, ATTACH_NVENC + 1] {
+            for bad in BAD {
+                let (mut node, ..) = open(V100);
+                let mut words = v100_words();
+                words[word] = bad;
+                node.gpu_attach_registers(0, &words).unwrap();
+                assert_eq!(facts(&node).gr_fs.unwrap().tpc_masks, V100_TPCS);
+                assert!(node.gpu_needs_attach_registers(0), "{word} = {bad:#x}");
+                // Only the missing registers, and what the first open has read stays.
+                let read = |node: &Node| {
+                    (0..ATTACH_REGISTERS.len())
+                        .filter(|&index| node.gpu_attach_register(0, index).is_some())
+                        .collect::<std::vec::Vec<_>>()
+                };
+                let missing = if word == ATTACH_VGX_FUSE {
+                    ATTACH_VGX_FUSE..ATTACH_NVENC
+                } else {
+                    ATTACH_NVENC..ATTACH_REGISTERS.len()
+                };
+                let missing = missing.collect::<std::vec::Vec<_>>();
+                assert_eq!(read(&node), missing, "{word} = {bad:#x}");
+                node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 45;
+                let before = facts(&node);
+                let mut again = [u32::MAX; ATTACH_REGISTERS.len()];
+                for index in missing {
+                    again[index] = v100_words()[index];
+                }
+                node.gpu_attach_registers(0, &again).unwrap();
+                let after = facts(&node);
+                assert_eq!(after.nvenc_caps_words, Some([0; 2]));
+                assert_eq!(after.temp_celsius, 45);
+                assert_eq!((after.ce, after.gr_fs), (before.ce, before.gr_fs));
+                assert_eq!(
+                    (after.fb_geo, after.gpc_mask),
+                    (before.fb_geo, before.gpc_mask)
+                );
+                assert_eq!(after.active_nvlink_mask, before.active_nvlink_mask);
+                assert!(!node.gpu_needs_attach_registers(0));
+                assert_eq!(read(&node), []);
+            }
+        }
+    }
+
+    /// A retry reads the branding words only. Each other fact stays as the first open left it.
+    #[test]
+    fn of_the_vgx_fuse_leave_the_other_facts() {
+        const GP104: (u32, u32) = (0x1340_00a1, 0x1bb3_10de);
+        const P100_PCIE: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
+        for chip in [P100_PCIE, GP104, V100] {
+            let (mut node, ..) = open(chip);
+            let mut words = v100_words();
+            // A copy-engine map that no default of these chips gives.
+            words[2..8].copy_from_slice(&[2, 2, 3, 3, 1, 1]);
+            words[11..13].fill(1 << 30);
+            words[ATTACH_TEMPERATURE] = if chip == V100 { 45 << 5 } else { 45 << 8 };
+            // FBPs, FBPAs, floorsweeping, LTCs, slice size and DRAM type.
+            words[30..41].copy_from_slice(&[4, 8, 0, 0, 0, 2, 0, 0x0002_0080, 0, 7, 7]);
+            words[ATTACH_VGX_FUSE] = u32::MAX;
+            node.gpu_attach_registers(0, &words).unwrap();
+            let before = facts(&node);
+            let CeState::Loaded(map) = before.ce else {
+                panic!("no map");
+            };
+            assert_ne!(Some(map), CeMapping::default_for_arch(before.arch()));
+            assert_ne!(map, CeMapping::from_present_mask(0x07, 0));
+            assert!(before.gr_fs.is_some() && before.fb_geo.is_some());
+            // What the adapter passes on the next open: all ones for a register that it does not read.
+            let mut again = [u32::MAX; ATTACH_REGISTERS.len()];
+            for (index, word) in again.iter_mut().enumerate() {
+                if node.gpu_attach_register(0, index).is_some() {
+                    assert!(index >= ATTACH_VGX_FUSE, "{index}");
+                    *word = 1;
+                }
+            }
+            node.gpu_attach_registers(0, &again).unwrap();
+            let after = facts(&node);
+            assert!(after.is_vgx && after.vgx_fuse_read);
+            let expected = GpuFacts {
+                is_vgx: after.is_vgx,
+                vgx_fuse_read: after.vgx_fuse_read,
+                brand_caps: after.brand_caps,
+                attach_unread: after.attach_unread,
+                ..before
+            };
+            assert_eq!(after.ce, before.ce, "{chip:x?}");
+            assert_eq!(after, expected, "{chip:x?}");
+        }
+    }
+
+    /// A PROM with the BIT 'B' data at an unaligned address, as GV100 VBIOS images have it.
+    fn nvenc_prom(flags: u32) -> std::vec::Vec<u8> {
+        let mut rom = std::vec![0u8; 0x1000];
+        rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+        rom[0x10c..0x112].copy_from_slice(&[b'B', 2, 0x25, 0, 0x3e, 2]);
+        rom[0x24a..0x24e].copy_from_slice(&flags.to_le_bytes());
+        rom
+    }
+
+    fn prom_word(rom: &[u8], addr: u64) -> Option<u32> {
+        let at = addr.checked_sub(0x30_0000)? as usize;
+        Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().unwrap()))
+    }
+
+    /// Each aligned PROM word that the flags read uses (the header scan, the token and both words under the
+    /// unaligned data pointer): unread, it takes no good flags away, and missing flags are read again.
+    #[test]
+    fn of_each_prom_word_are_read_again() {
+        let good = nvenc_prom(0x4112);
+        let mut used = std::vec::Vec::new();
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::read_prom_nvenc_flags(|addr| {
+                used.push(addr);
+                prom_word(&good, addr)
+            }),
+            Some(Some(0x4112))
+        );
+        used.sort_unstable();
+        used.dedup();
+        for word in [0x30_0100, 0x30_010c, 0x30_0248, 0x30_024c] {
+            assert!(used.contains(&word), "{word:#x}");
+        }
+        let (mut node, ..) = open(V100);
+        node.gpu_attach_registers(0, &v100_words()).unwrap();
+        for (word, bad) in used.into_iter().flat_map(|word| BAD.map(|bad| (word, bad))) {
+            let unread = |addr| {
+                if addr == word {
+                    Some(bad)
+                } else {
+                    prom_word(&good, addr)
+                }
+            };
+            let case = std::format!("{word:#x} = {bad:#x}");
+            // Good flags stay.
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.vbios_nvenc_flags = Some(0x4112);
+            gpu.read_vbios_nvenc_flags(unread);
+            assert_eq!(facts(&node).vbios_nvenc_flags, Some(0x4112), "{case}");
+            assert!(!node.gpu_needs_attach_registers(0), "{case}");
+            // Unread at the first read, then at the next open too, then good.
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.vbios_nvenc_flags = None;
+            gpu.read_vbios_nvenc_flags(unread);
+            assert!(node.gpu_needs_attach_registers(0), "{case}");
+            node.gpu_attach_prom(0, unread);
+            assert_eq!(facts(&node).vbios_nvenc_flags, None, "{case}");
+            assert!(node.gpu_needs_attach_registers(0), "{case}");
+            node.gpu_attach_prom(0, |addr| prom_word(&good, addr));
+            assert_eq!(facts(&node).vbios_nvenc_flags, Some(0x4112), "{case}");
+            assert!(!node.gpu_needs_attach_registers(0), "{case}");
+            node.gpu_attach_prom(0, |_| panic!("nothing is missing"));
+        }
+    }
+
+    /// Registers are not read for missing flags, and a good PROM without the token is not read at each open.
+    #[test]
+    fn of_the_vbios_flags_need_the_prom_only() {
+        let (mut node, ..) = open(V100);
+        node.gpu_attach_registers(0, &v100_words()).unwrap();
+        let gpu = node.gpus.facts_mut(0xb300).unwrap();
+        gpu.read_vbios_nvenc_flags(|_| None);
+        assert!(node.gpu_needs_attach_registers(0));
+        assert!((0..ATTACH_REGISTERS.len()).all(|i| node.gpu_attach_register(0, i).is_none()));
+        let mut without = nvenc_prom(0x4112);
+        without[0x10c] = b'Z';
+        node.gpu_attach_prom(0, |addr| prom_word(&without, addr));
+        assert_eq!(facts(&node).vbios_nvenc_flags, None);
+        assert!(!node.gpu_needs_attach_registers(0));
+        node.gpu_attach_prom(0, |_| panic!("nothing is missing"));
+    }
+
+    const GM107: (u32, u32) = (0x1170_00a2, 0x1391_10de);
+    const GP104: (u32, u32) = (0x1340_00a1, 0x1bb0_10de);
+    const P100_PCIE: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
+
+    /// Words that give every value of the chip, none of them a default.
+    fn good_words(chip: (u32, u32)) -> Words {
+        let mut words = v100_words();
+        // A copy-engine map that no default gives, and a JTAG word.
+        words[2..8].copy_from_slice(&[2, 2, 3, 3, 1, 1]);
+        words[11..13].fill(1 << 30);
+        // As the sensor of the chip gives it (`attach_temperature_comes_from_the_chips_die_sensor`).
+        words[ATTACH_TEMPERATURE] = match chip {
+            V100 => 0x1d,
+            GM107 => 0x2000_1bf0,
+            _ => 0x2000_1f08,
+        };
+        // FBPs, FBPAs, floorsweeping, half FBPAs, LTCs, slices and DRAM type.
+        words[30..41].copy_from_slice(&[
+            4,
+            8,
+            0,
+            0,
+            0,
+            2,
+            0x2000_0000,
+            0x0002_0080,
+            0x0002_0080,
+            7,
+            4,
+        ]);
+        // VGX, and the brand words of a Quadro.
+        words[ATTACH_VGX_FUSE..ATTACH_NVENC].copy_from_slice(&[1, 0, 1 << 16, 1]);
+        words[ATTACH_NVENC..].copy_from_slice(&[1, 0x2000_0000]);
+        words
+    }
+
+    /// The registers that are by design not read again when they alone came unread, with the reason.
+    fn not_read_again(chip: (u32, u32), index: usize) -> Option<&'static str> {
+        let maxwell = chip == GM107;
+        match index {
+            0 => Some("the JTAG word: nothing reads it"),
+            2..13 if maxwell => Some("the chip fixes the copy-engine map"),
+            6..11 if chip == GP104 => Some("GP104 has 4 PCE words"),
+            8..11 if chip == P100_PCIE => Some("GP100 has 6 PCE words"),
+            23..29 if maxwell || chip == GP104 => Some("the chip has no NVLink"),
+            36 | 40 => (!maxwell).then_some("a Maxwell geometry word"),
+            37..40 => maxwell.then_some("a Pascal and Volta geometry word"),
+            _ => None,
+        }
+    }
+
+    /// The registers that the next open reads.
+    fn asked(node: &Node) -> std::vec::Vec<usize> {
+        (0..ATTACH_REGISTERS.len())
+            .filter(|&index| node.gpu_attach_register(0, index).is_some())
+            .collect()
+    }
+
+    /// One open as the adapter makes it: the words that it is asked for, all ones for the others.
+    fn attach_again(node: &mut Node, from: &Words) {
+        let mut words = [u32::MAX; ATTACH_REGISTERS.len()];
+        for index in asked(node) {
+            words[index] = from[index];
+        }
+        node.gpu_attach_registers(0, &words).unwrap();
+    }
+
+    /// The facts without the record of what came unread.
+    fn values(node: &Node) -> GpuFacts {
+        GpuFacts {
+            attach_unread: 0,
+            ..facts(node)
+        }
+    }
+
+    /// Every attach register, one at a time. A good value is not replaced by an unread one, and an unread one is
+    /// read again until it is there.
+    #[test]
+    fn of_each_register_take_nothing_away_and_are_read_again() {
+        for chip in [V100, P100_PCIE, GP104, GM107] {
+            let good = good_words(chip);
+            let (mut node, ..) = open(chip);
+            attach_again(&mut node, &good);
+            let reference = values(&node);
+            assert!(!node.gpu_needs_attach_registers(0), "{chip:x?}");
+            assert!(reference.gr_fs.is_some() && reference.fb_geo.is_some());
+            assert!(reference.temp_celsius > 0, "{chip:x?}");
+            for index in 0..ATTACH_REGISTERS.len() {
+                let present = facts(&node).has_attach_register(index);
+                for bad in BAD {
+                    let case = std::format!("{chip:x?} register {index} = {bad:#x}");
+                    let mut unread = good;
+                    unread[index] = bad;
+                    // Good first, unread later: alone, and with all the others unread too.
+                    for later in [unread, [bad; ATTACH_REGISTERS.len()]] {
+                        let (mut node, ..) = open(chip);
+                        attach_again(&mut node, &good);
+                        node.gpu_attach_registers(0, &later).unwrap();
+                        assert_eq!(values(&node), reference, "{case}");
+                    }
+                    if !present {
+                        continue;
+                    }
+                    // Unread at the first open.
+                    let (mut node, ..) = open(chip);
+                    attach_again(&mut node, &unread);
+                    if not_read_again(chip, index).is_some() {
+                        assert!(!asked(&node).contains(&index), "{case}");
+                        continue;
+                    }
+                    // Asked for at the second open, and at the third when it is still unread.
+                    for _ in 0..2 {
+                        assert!(node.gpu_needs_attach_registers(0), "{case}");
+                        assert!(asked(&node).contains(&index), "{case}");
+                        attach_again(&mut node, &unread);
+                    }
+                    assert!(asked(&node).contains(&index), "{case}");
+                    attach_again(&mut node, &good);
+                    assert_eq!(values(&node), reference, "{case}");
+                    assert!(!node.gpu_needs_attach_registers(0), "{case}");
+                }
+            }
+        }
+    }
+
+    const GP100: (u32, u32) = (0x1300_00a1, 0x15f9_10de);
+    const GP102: (u32, u32) = (0x1320_00a1, 0x1b06_10de);
+    const GP107: (u32, u32) = (0x1370_00a1, 0x1c82_10de);
+
+    /// The attach registers of each chip's copy-engine window: `PCE2LCE_CONFIG` words, then `GRCE_CONFIG`.
+    fn ce_window(chip: (u32, u32)) -> std::vec::Vec<usize> {
+        let pce = match chip {
+            GP100 | P100_PCIE => 6,
+            GP102 => 4,
+            GP107 => 3,
+            _ => 9,
+        };
+        (2..2 + pce).chain(11..13).collect()
+    }
+
+    /// Words of a copy-engine map that no default gives, with `unread` failed.
+    fn ce_words(unread: &[usize]) -> Words {
+        let mut words = v100_words();
+        words[2..8].copy_from_slice(&[2, 2, 3, 3, 1, 1]);
+        words[11..13].fill(1 << 30);
+        for &index in unread {
+            words[index] = BAD[1];
+        }
+        words
+    }
+
+    fn decoded(chip: (u32, u32), words: &Words) -> CeState {
+        let ce: [u32; 11] = core::array::from_fn(|i| words[2 + i]);
+        let arch = GpuFacts::new(chip.0, chip.1, 0, 0xa1).arch();
+        CeState::Loaded(CeMapping::from_registers_for_arch(arch, &ce).unwrap())
+    }
+
+    /// The first open publishes a default or a partial map. A retry that reads more of the window replaces it,
+    /// though one word still fails. A retry that reads less does not.
+    #[test]
+    fn of_copy_engines_publish_what_a_retry_reads_more() {
+        for chip in [GP100, P100_PCIE, GP102, GP107] {
+            let window = ce_window(chip);
+            for &missing in &window {
+                let case = std::format!("{chip:x?} register {missing}");
+                let (mut node, ..) = open(chip);
+                attach_again(&mut node, &ce_words(&window));
+                let none_read = facts(&node).ce;
+                attach_again(&mut node, &ce_words(&[missing]));
+                let better = decoded(chip, &ce_words(&[missing]));
+                assert_ne!(none_read, better, "{case}");
+                assert_eq!(facts(&node).ce, better, "{case}");
+                for &other in window.iter().filter(|&&other| other != missing) {
+                    attach_again(&mut node, &ce_words(&[other]));
+                    assert_eq!(facts(&node).ce, better, "{case}, then {other}");
+                }
+                attach_again(&mut node, &ce_words(&window));
+                assert_eq!(facts(&node).ce, better, "{case}, then none");
+                attach_again(&mut node, &ce_words(&[]));
+                assert_eq!(facts(&node).ce, decoded(chip, &ce_words(&[])), "{case}");
+            }
+        }
+        // GV100 has no partial map.
+        for missing in ce_window(V100) {
+            let (mut node, ..) = open(V100);
+            attach_again(&mut node, &ce_words(&[missing]));
+            assert_eq!(facts(&node).ce, CeState::Unknown, "{missing}");
+            attach_again(&mut node, &ce_words(&[]));
+            assert_eq!(facts(&node).ce, decoded(V100, &ce_words(&[])));
+        }
+    }
+
+    /// The L2 slice word: the unicast one (37) comes before the broadcast one (38).
+    #[test]
+    fn of_geometry_publish_the_preferred_word_that_a_retry_reads() {
+        const UNICAST: usize = ATTACH_FB + 7;
+        const BROADCAST: usize = ATTACH_FB + 8;
+        for chip in [GP100, P100_PCIE, GP102, GP107, V100] {
+            let mut good = good_words(chip);
+            good[BROADCAST] = 0x0001_0080;
+            let without = |index: usize| {
+                let mut words = good;
+                words[index] = BAD[1];
+                words
+            };
+            let slices = |node: &Node| facts(node).fb_geo.unwrap().lts_count;
+            let case = std::format!("{chip:x?}");
+            let (mut node, ..) = open(chip);
+            attach_again(&mut node, &without(UNICAST));
+            assert_eq!(slices(&node), 2, "{case}");
+            attach_again(&mut node, &without(UNICAST));
+            assert_eq!(slices(&node), 2, "{case}");
+            attach_again(&mut node, &without(BROADCAST));
+            assert_eq!(slices(&node), 4, "{case}");
+            let preferred = facts(&node);
+            assert_eq!(preferred.props.l2_cache.total_l2_bytes, 4 * 128 * 1024);
+            // The other way: the fallback does not replace it.
+            attach_again(&mut node, &without(UNICAST));
+            assert_eq!(slices(&node), 4, "{case}");
+            // Nor does it when the unicast word answers, but with 0.
+            let mut zero = good;
+            zero[UNICAST] = 0;
+            attach_again(&mut node, &zero);
+            assert_eq!(slices(&node), 4, "{case}");
+            // Each geometry word failing with the retry: the unicast geometry is published when the decoder
+            // still has it, which is without the broadcast word and the two Maxwell words.
+            for word in 0..11 {
+                let (mut node, ..) = open(chip);
+                attach_again(&mut node, &without(UNICAST));
+                let mut words = good;
+                words[ATTACH_FB + word] = BAD[1];
+                attach_again(&mut node, &words);
+                let expected = if [6, 8, 10].contains(&word) { 4 } else { 2 };
+                assert_eq!(slices(&node), expected, "{case} word {word}");
+            }
+        }
     }
 
     #[test]
@@ -17211,6 +17632,56 @@ fn shared_dir_node(gpus: u32, gsp: bool) -> Box<Node> {
     node
 }
 
+/// 0x137 `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` on the client object: the host range of the release the node serves,
+/// twice (`cliresCtrlCmdVgpuGetVgpuVersion_IMPL`, 620.85.02 `client_resource.c:5509-5528`), over the 0xa5 input of the
+/// control sweep; a release whose range was not read stays NOT_SUPPORTED (SD-244).
+#[test]
+fn vgpu_version_reports_the_host_range_of_the_served_release() {
+    for (release, reply) in [
+        (&b"580.178.04"[..], Some([0x0012_0001u32, 0x001a_0001])),
+        (b"620.85.02", Some([0x001a_0001, 0x001f_0001])),
+        (b"621.73.03", None),
+    ] {
+        let mut node = Box::new(Node::new());
+        node.configure_version_for_test(false, false, release);
+        let who = caller(0, false, 0);
+        let client = root(&mut node, &who);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5u8; 16];
+        let result = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, client],
+            0x137,
+            &mut params,
+            &mut [],
+        );
+        match reply {
+            Some([min, max]) => {
+                assert_eq!(result, 0);
+                assert_eq!(
+                    [
+                        word(&params, 0),
+                        word(&params, 4),
+                        word(&params, 8),
+                        word(&params, 12)
+                    ],
+                    [min, max, min, max]
+                );
+            }
+            None => {
+                assert_eq!(result, 0x56);
+                assert!(params.iter().all(|b| *b == 0xa5));
+            }
+        }
+    }
+}
+
 /// A new user (`file`) allocates a device on `device`, a `0x70` DMA handle and 64 KiB of video memory, then
 /// maps 4 KiB of it with `NV_ESC_RM_MAP_MEMORY_DMA`: `DMA_OFFSET_FIXED` at `fixed` or dynamic. Returns (status, VA).
 fn shared_dir_map(node: &mut Node, file: u64, device: u32, fixed: Option<u64>) -> (u32, u64) {
@@ -18741,8 +19212,9 @@ fn video_engine_utilisation_is_measured_or_refused() {
 /// GP100's doubled clock domains: stock 580.178.04 maps a Tesla P100's graphics clock to
 /// GPC2CLK (`0x1000`) at 50 %, memory to MCLK, video to SYS2CLK (`0x8000`) at 50 % with flags
 /// 0, lists the 2x domains in `0x20809001`, and answers GPC2CLK at twice the clock nvidia-smi
-/// shows [O]. The node answers twice its live 1x clocks there, and twice its GPCCLK rating in
-/// `0x2080a026`. GV100 and GP102 keep their answers.
+/// shows [O]. The node answers twice its live 1x clocks there; on the recorded PCIe 16 GB
+/// board `0x2080a026` answers NVIDIA's recorded vpstate index, 715000 memory clock and GPC2CLK
+/// rating. GV100 and GP102 keep their answers.
 #[test]
 fn gp100_answers_the_doubled_clock_domains() {
     let public_map = |sub: &mut Gp100Subdevice| {
@@ -18800,8 +19272,9 @@ fn gp100_answers_the_doubled_clock_domains() {
     );
     assert_eq!(domains(&mut p100), [0x002d_f030, 0x0029_f000]);
     assert_eq!(clock_info(&mut p100), [2_379_000, 715_000, 2_150_000]);
-    // Arch rating (no VBIOS table in the fixture): boost 1328 MHz.
-    assert_eq!(vpstate_boost(&mut p100), (2_656_000, 1_328_000));
+    // The recorded GP100 board answers NVIDIA's arch rating for every virtual pstate: boost
+    // 1328 MHz and its GPC2CLK 2657 MHz (not twice GPCCLK: 2656).
+    assert_eq!(vpstate_boost(&mut p100), (2_657_000, 1_328_000));
 
     for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1320_00a1, 0x1b06_10de)] {
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
@@ -18819,6 +19292,255 @@ fn gp100_answers_the_doubled_clock_domains() {
         assert_eq!(clock_info(&mut other), [0, 715_000, 0], "{boot0:#x}");
         let boost = GpuFacts::arch_clock_defaults(boot0).1;
         assert_eq!(vpstate_boost(&mut other), (0, boost), "{boot0:#x}");
+    }
+}
+
+/// Sets entry `i` of a `0x20809064` public-domain request.
+fn public_entry(params: &mut [u8], i: usize, public: u32) {
+    let at = 8 + 16 * i;
+    params[at..at + 4].copy_from_slice(&public.to_le_bytes());
+}
+
+/// FNV-1a of a reply, for the recorded whole-answer checks below.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// `0x2080a060` and `0x208090b0` on the recorded GP100 board (Tesla P100 PCIe 16 GB, 10de:15f8)
+/// are NVIDIA's whole answers (`gp100_clock_domains`: parity5 and parity3 recordings, zero
+/// input); GV100 and the other GP100 boards (10de:15f7, 10de:15f9) keep theirs.
+#[test]
+fn gp100_a060_and_clock_units_are_nvidia_s_answers() {
+    let mut p100 = Gp100Subdevice::new();
+    let mut a060 = std::vec![0u8; 28];
+    assert_eq!(p100.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+    assert_eq!(fnv1a(&a060), 0x5d69_e6a4_8e23_9792);
+    let mut units = std::vec![0u8; 928];
+    assert_eq!(p100.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+    assert_eq!(fnv1a(&units), 0x1ec4_57b1_e7af_be53);
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut a060 = std::vec![0u8; 28];
+    assert_eq!(v100.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+    assert_eq!(word(&a060, 0x10), 0x0038_0037);
+    let mut units = std::vec![0u8; 928];
+    assert_eq!(v100.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+    assert!(units.iter().all(|&b| b == 0));
+    for pci in [0x15f7_10de, 0x15f9_10de] {
+        let mut other = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        let mut a060 = std::vec![0u8; 28];
+        assert_eq!(other.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+        assert_eq!(word(&a060, 0x10), 0x0038_0037, "{pci:#x}");
+        let mut units = std::vec![0u8; 928];
+        assert_eq!(other.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+        assert!(units.iter().all(|&b| b == 0), "{pci:#x}");
+    }
+}
+
+/// GP100's doubled clock domains and vpstate answers as NVIDIA's driver gives them on the
+/// recorded Tesla P100 PCIe 16 GB board: the domain masks, the public map, the boost virtual
+/// pstate (index 2, GPC2CLK 2657000, MCLK 715000) and the domains info carry the same masks.
+/// A single query of an unmeasured domain is N/A; on that board XBAR2CLK follows GPC2CLK and
+/// SYS2CLK. GV100 keeps its 1x answers.
+#[test]
+fn gp100_clock_domains_are_the_doubled_ones_nvidia_answers() {
+    let hex = |text: &str| -> std::vec::Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    };
+    let ask = |p100: &mut Gp100Subdevice, cmd: u32, bytes: usize, input: &str| {
+        let mut params = std::vec![0u8; bytes];
+        let input = hex(input);
+        params[..input.len()].copy_from_slice(&input);
+        let rc = p100.control(cmd, &mut params);
+        (rc, params)
+    };
+    let mut p100 = Gp100Subdevice::new();
+    // Domains, type 0.
+    let (rc, out) = ask(&mut p100, CMD_CLK_GET_DOMAINS, 8, "0000000000000000");
+    assert_eq!((rc, out), (0, hex("30f02d0000000000")));
+    // Public domains: graphics and memory, then video.
+    let input = "000000000200000001000000000000000000000000000000040000";
+    let (rc, out) = ask(&mut p100, CMD_CLK_GET_PUBLIC_DOMAIN_INFO, 520, input);
+    assert_eq!(rc, 0);
+    let recorded = "00000000020000000100000000100000010000003200000004000000100000000100000064";
+    assert_eq!(out[..recorded.len() / 2], hex(recorded)[..]);
+    let (_, out) = ask(
+        &mut p100,
+        CMD_CLK_GET_PUBLIC_DOMAIN_INFO,
+        520,
+        "000000000100000008",
+    );
+    let recorded = hex("000000000100000008000000008000000000000032000000");
+    assert_eq!(out[..24], recorded[..]);
+    // The boost virtual pstate for GPC2CLK and MCLK: NVIDIA's recorded whole answer.
+    let input = "0004000000000000000000000000000002000000001000000000000000000000000000001000";
+    let (rc, out) = ask(&mut p100, CMD_PERF_GET_VIRTUAL_PSTATE_INFO, 532, input);
+    assert_eq!(rc, 0);
+    let recorded = hex(concat!(
+        "00040000020000000400000001000000020000000010000000000000e88a2800",
+        "000000001000000000000000f8e80a0000000000"
+    ));
+    assert_eq!(out[..recorded.len()], recorded[..]);
+    // CUDA_MAX (0x10000) keeps its index 1 and answers the boost GPC2CLK; BASE (0x800) is
+    // index 2 with the base GPC2CLK; both carry NVIDIA's 715000 memory clock.
+    for (vpstate, index, gpc2) in [
+        (0x0001_0000u32, 1u32, 2_657_000u32),
+        (0x0000_0800, 2, 2_379_000),
+    ] {
+        let mut vp = std::vec![0u8; 532];
+        vp[0..4].copy_from_slice(&vpstate.to_le_bytes());
+        vp[16] = 2;
+        vp[20..24].copy_from_slice(&0x1000u32.to_le_bytes());
+        vp[36..40].copy_from_slice(&0x10u32.to_le_bytes());
+        assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp), 0);
+        assert_eq!(
+            (vp[4] as u32, word(&vp, 28), word(&vp, 44)),
+            (index, gpc2, 715_000),
+            "vpstate {vpstate:#x}"
+        );
+    }
+    // The domains info and the domain mask are the same.
+    let (rc, out) = ask(&mut p100, CMD_CLK_DOMAINS_GET_INFO, 10800, "");
+    let masks = (word(&out, 0x10), word(&out, 0x14));
+    assert_eq!((rc, masks), (0, (0x002d_f030, 0x0029_f000)));
+
+    // GPC2CLK: twice the graphics clock; N/A when no 1x clock is known (0).
+    let ask1 = |p100: &mut Gp100Subdevice, domain: u32| {
+        let mut params = std::vec![0u8; 1544];
+        params[4..8].copy_from_slice(&1u32.to_le_bytes());
+        params[12..16].copy_from_slice(&domain.to_le_bytes());
+        let rc = p100.control(CMD_CLK_GET_INFO_V2, &mut params);
+        (rc, word(&params, 16), word(&params, 20))
+    };
+    p100.facts().live_gpc_khz = 0;
+    assert_eq!(ask1(&mut p100, 0x1000), (status::NOT_SUPPORTED.0, 0, 0));
+    p100.facts().live_gpc_khz = 405_000;
+    assert_eq!(ask1(&mut p100, 0x1000), (0, 810_000, 810_000));
+    // LTC2CLK and HUB2CLK are not measured: N/A as a single query.
+    for domain in [0x2000u32, 0x1_0000] {
+        assert_eq!(
+            ask1(&mut p100, domain),
+            (status::NOT_SUPPORTED.0, 0, 0),
+            "domain {domain:#x}"
+        );
+    }
+    // XBAR2CLK, SYS2CLK and NVDCLK unknown are N/A too.
+    p100.facts().live_xbar_khz = 0;
+    p100.facts().live_sys_khz = 0;
+    p100.facts().live_nvd_khz = 0;
+    for domain in [0x2u32, 0x4000, 0x8000, 0x10_0000] {
+        assert_eq!(
+            ask1(&mut p100, domain),
+            (status::NOT_SUPPORTED.0, 0, 0),
+            "domain {domain:#x}"
+        );
+    }
+    let facts = p100.facts();
+    facts.live_gpc_khz = 1_189_500;
+    facts.live_xbar_khz = 1_189_500;
+    facts.live_sys_khz = 1_075_500;
+    facts.live_nvd_khz = 540_000;
+    assert_eq!(ask1(&mut p100, 0x4000), (0, 2_379_000, 2_379_000));
+    assert_eq!(ask1(&mut p100, 0x8000), (0, 2_151_000, 2_151_000));
+    assert_eq!(ask1(&mut p100, 0x4), (0, 1_075_500, 1_075_500));
+
+    // GV100 keeps its 1x domains.
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut out = std::vec![0u8; 8];
+    assert_eq!(v100.control(CMD_CLK_GET_DOMAINS, &mut out), 0);
+    assert_eq!(word(&out, 0), 0x003c_0037);
+}
+
+/// GP100 boards other than the recorded PCIe 16 GB board (the 12 GB PCIe board, 10de:15f7, and
+/// the SXM2 module, 10de:15f9) keep their merge-base answers: the doubled clock domains (the
+/// 2x masks, the public map GPC2CLK 50 % / MCLK / SYS2CLK 50 %, twice a populated live clock,
+/// the GP100 domain-info table and GP100 utilization), the shared `0x2080a060` without clock
+/// units and the shared vpstate index and live memory clock. None of the recorded overrides
+/// is given on them: `0x2080a060`/`0x208090b0` words, vpstate index 2 / 715000 / GPC2 rating,
+/// XBAR2CLK doubling and the N/A of a single unmeasured clock (OK with 0 instead).
+#[test]
+fn other_gp100_boards_keep_their_previous_clock_answers() {
+    use crate::gpu::gp100_clock_domains as dom2;
+    for pci in [0x15f7_10deu32, 0x15f9_10de] {
+        let mut p100 = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        assert!(p100.facts().is_gp100());
+        let mut domains = std::vec![0u8; 8];
+        assert_eq!(p100.control(CMD_CLK_GET_DOMAINS, &mut domains), 0);
+        assert_eq!(word(&domains, 0), 0x002d_f030, "{pci:#x}");
+        let mut public = std::vec![0u8; 520];
+        public[4] = 2;
+        for (i, public_dom) in [1u32, 4].into_iter().enumerate() {
+            public_entry(&mut public, i, public_dom);
+        }
+        assert_eq!(p100.control(CMD_CLK_GET_PUBLIC_DOMAIN_INFO, &mut public), 0);
+        assert_eq!(
+            (
+                (word(&public, 12), word(&public, 16), word(&public, 20)),
+                (word(&public, 28), word(&public, 32), word(&public, 36))
+            ),
+            ((0x1000, 1, 50), (0x10, 1, 100)),
+            "{pci:#x}"
+        );
+        // The domain-info reply keeps the GP100 table (merge-base guard), the same layout
+        // the P-state replies use on these boards.
+        let mut info = std::vec![0u8; 10800];
+        assert_eq!(p100.control(CMD_CLK_DOMAINS_GET_INFO, &mut info), 0);
+        let mut gp100_info = std::vec![0u8; 10800];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::clk_domains_info_gp100(&mut gp100_info),
+            status::OK
+        );
+        assert!(info == gp100_info, "{pci:#x}");
+        // 0x2080a060 and the clock units are the shared ones (no clock units).
+        let mut a060 = std::vec![0u8; 28];
+        assert_eq!(p100.control(CMD_PERF_GET_PSTATES20_BOOST, &mut a060), 0);
+        let mut shared_a060 = std::vec![0u8; 28];
+        assert_eq!(
+            crate::rmapi::nvml_ctrl::perf_pstates20_boost(&mut shared_a060),
+            status::OK
+        );
+        assert!(a060 == shared_a060, "{pci:#x}");
+        let mut units = std::vec![0u8; 928];
+        assert_eq!(p100.control(super::ctrl_ext4::CMD_CLK_90B0, &mut units), 0);
+        assert!(units.iter().all(|&b| b == 0), "{pci:#x}");
+        // Twice a populated live clock; an unmeasured single clock is OK with 0 (no N/A).
+        let facts = p100.facts();
+        facts.live_gpc_khz = 1_328_500;
+        facts.live_sys_khz = 1_075_000;
+        facts.live_xbar_khz = 1_075_000;
+        let ask1 = |p100: &mut Gp100Subdevice, domain: u32| {
+            let mut params = std::vec![0u8; 1544];
+            params[4..8].copy_from_slice(&1u32.to_le_bytes());
+            params[12..16].copy_from_slice(&domain.to_le_bytes());
+            let rc = p100.control(CMD_CLK_GET_INFO_V2, &mut params);
+            (rc, word(&params, 16))
+        };
+        assert_eq!(ask1(&mut p100, dom2::GPC2CLK), (0, 2_657_000), "{pci:#x}");
+        assert_eq!(ask1(&mut p100, dom2::SYS2CLK), (0, 2_150_000), "{pci:#x}");
+        // XBAR2CLK is not doubled on these boards (recorded override absent).
+        assert_eq!(ask1(&mut p100, dom2::XBAR2CLK), (0, 0), "{pci:#x}");
+        p100.facts().live_gpc_khz = 0;
+        assert_eq!(ask1(&mut p100, 0x1), (0, 0), "{pci:#x}");
+        // The boost virtual pstate: the live memory clock, nothing for GPC2CLK, the shared index.
+        p100.facts().live_mclk_khz = 729_000;
+        p100.facts().mclk_state = crate::gpu::telemetry_validity::State::Valid;
+        let mut vp = std::vec![0u8; 532];
+        vp[0..4].copy_from_slice(&0x400u32.to_le_bytes());
+        vp[16..20].copy_from_slice(&2u32.to_le_bytes());
+        vp[20..24].copy_from_slice(&dom2::GPC2CLK.to_le_bytes());
+        vp[36..40].copy_from_slice(&dom2::MCLK.to_le_bytes());
+        assert_eq!(p100.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut vp), 0);
+        // Index 3 (the 0x400 selector, the shared rule), GPC2CLK twice the boost GPCCLK
+        // rating (2 * 1_328_000, the merge-base answer), live MCLK 729000.
+        assert_eq!(
+            (word(&vp, 4), word(&vp, 28), word(&vp, 44)),
+            (3, 2_656_000, 729_000),
+            "{pci:#x}"
+        );
     }
 }
 
@@ -31679,6 +32401,7 @@ mod pr10_tests {
                 6, 7, 0, 0, 0, 0, 0, 1, 1,
             ]));
             facts.ce = CeState::Loaded(CeMapping::from_present_mask(0x1ff, 0));
+            (facts.vgx_fuse_read, facts.nvenc_caps_words) = (true, Some([0; 2]));
         }
         // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2), when only
         // `display_fuse` was cached without running the full attach sweep (minor 3), or when
@@ -33361,6 +34084,7 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
         gpu_ctrl_status: 0x1081_0040,  // Current Gen 1 x8
         root_ctrl_status: 0x1081_0040, // Root Current Gen 1 x8
         irq: 37,
+        gen_regs: None,
     };
     let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
     sub.facts().pcie_link_caps = Some(caps);
@@ -33396,6 +34120,99 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
     assert_eq!(word(&clk, 16), 1);
     assert_eq!(word(&clk, 20), 1);
     assert_eq!(word(&clk, 28), 1);
+}
+
+/// `PCIE_GEN_INFO` against stock 580.178.04. A GTX 750 Ti in a slot that runs at Gen2 x4 answered `0x211000` with
+/// LNKSTA `0x1042` and these three words; the other expected words are stock `_nv017281rm` then `_nv017456rm` run
+/// offline with that value of `0x8c1c0`. `0x222000` is a V100's recorded reply, with the words of another V100.
+#[test]
+fn pcie_gen_info_follows_stocks_strap_words() {
+    use crate::gpu::chip_arch::ArchFamily;
+    use crate::gpu::cpu_rm_info::{LinkCaps, PcieGenRegs};
+    let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
+    let mut reply = |lnkcap: u32, lnksta: u32, family, strap, fuse, speed_cap| {
+        sub.facts().pcie_link_caps = Some(LinkCaps {
+            gpu: lnkcap,
+            gpu_ctrl_status: lnksta << 16,
+            gen_regs: PcieGenRegs::read_with(Some(family), |off| match off {
+                0x8_8610 => Some(strap),
+                0x2_1250 => Some(fuse),
+                0x8_c1c0 => Some(speed_cap),
+                _ => None,
+            }),
+            ..LinkCaps::default()
+        });
+        let mut v2 = std::vec![0u8; 420];
+        v2[0..4].copy_from_slice(&1u32.to_le_bytes());
+        v2[4..8].copy_from_slice(&0x2du32.to_le_bytes());
+        assert_eq!(sub.control(CMD_BUS_INFO_V2, &mut v2), 0);
+        let mut top = [0u8; 16];
+        top[..4].copy_from_slice(&1u32.to_le_bytes());
+        top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
+        let mut v1 = [0u8; 8];
+        v1[..4].copy_from_slice(&0x2du32.to_le_bytes());
+        let call = Call {
+            caller: sub.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let status = capability_control(
+            &mut sub.node,
+            &mut super::channel::NoEngine,
+            &call,
+            [sub.client, sub.subdevice],
+            CMD_BUS_INFO,
+            &mut top,
+            &mut v1,
+        );
+        assert_eq!(status, 0);
+        assert_eq!(word(&v1, 4), word(&v2, 8));
+        word(&v2, 8)
+    };
+    let gm107 = ArchFamily::Maxwell1;
+    // The Link Capabilities speed reads 3 early in stock's start and 2 later: the reply is the same.
+    for lnkcap in [0x0045_3d03, 0x0045_3d02] {
+        let got = reply(lnkcap, 0x1042, gm107, 0x1001, 0, 0x0012_0032);
+        assert_eq!(got, 0x0021_1000, "{lnkcap:#x}");
+    }
+    for (speed_cap, want) in [
+        (0x0002_0032, 0x0021_2000),
+        (0x0022_0032, 0x0020_0000),
+        (0x0032_0032, 0x0020_0000),
+    ] {
+        let got = reply(0x0045_3d03, 0x1042, gm107, 0x1001, 0, speed_cap);
+        assert_eq!(got, want, "{speed_cap:#x}");
+    }
+    let got = reply(
+        0x0045_4103,
+        0x1103,
+        ArchFamily::Volta,
+        0x1001,
+        0,
+        0x0003_0036,
+    );
+    assert_eq!(got, 0x0022_2000);
+    // GEN is never above the Link Capabilities speed, whatever the field allows.
+    let got = reply(0x0045_3d02, 0x1042, gm107, 0x1001, 0, 0x0003_0036);
+    assert_eq!(got, 0x0021_1000);
+    for bad in [u32::MAX, 0xbadf_1100] {
+        for (strap, fuse, speed_cap) in [
+            (bad, 0, 0x0012_0032),
+            (0x1001, bad, 0x0012_0032),
+            (0x1001, 0, bad),
+        ] {
+            let got = reply(0x0045_3d03, 0x1042, gm107, strap, fuse, speed_cap);
+            assert_eq!(got, 0x0021_2000, "{bad:#x}");
+        }
+    }
+    // No Gen3 strap, the FUSE bit, an unreadable word, or a chip stock answers from GSP-RM: the caps speed as before.
+    let before = 0x0021_2000;
+    let mut lnk =
+        |family, strap, fuse, speed_cap| reply(0x0045_3d03, 0x1042, family, strap, fuse, speed_cap);
+    assert_eq!(lnk(gm107, 0x0001, 0, 0x0012_0032), before);
+    assert_eq!(lnk(gm107, 0x1001, 1, 0x0012_0032), before);
+    assert_eq!(lnk(ArchFamily::Turing, 0x1001, 0, 0x0012_0032), before);
+    assert_eq!(PcieGenRegs::read_with(Some(gm107), |_| None), None);
 }
 
 /// `0x20809004` (`CMD_CLK_GET_INFO_V2`) writes the domain frequency to actualFreq (+0x08),
@@ -34357,6 +35174,36 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
     assert_eq!(status[0x20 + 5 * 0xd0 + 0x0f], 2, "link 5 nvlinkVersion");
 }
 
+/// 0x219 `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` on the client object (`gpumgrGetSliLinks`, 620.85.02
+/// `gpu_mgr_sli.c:497-586`): with one attached GPU every word of the 1152 bytes is INVALID_ID and the status OK; with
+/// two it stays NOT_SUPPORTED and the buffer is left (SD-204).
+#[test]
+fn video_links_of_one_attached_gpu_are_all_invalid() {
+    for gpus in [1u32, 2] {
+        let mut node = shared_dir_node(gpus, false);
+        let who = caller(0, false, 0);
+        let client = root(&mut node, &who);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut params = std::vec![0xa5u8; 1152];
+        let result = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [client, client],
+            0x219,
+            &mut params,
+            &mut [],
+        );
+        let (status, byte) = if gpus == 1 { (0, 0xff) } else { (0x56, 0xa5) };
+        assert_eq!(result, status, "{gpus} GPUs");
+        assert!(params.iter().all(|b| *b == byte), "{gpus} GPUs");
+    }
+}
+
 /// 0x139 `NV0000_CTRL_CMD_SYSTEM_GET_RM_INSTANCE_ID` on the client object: the id the module load set
 /// (`OBJSYS::rmInstanceId`), the same for every client.
 #[test]
@@ -34383,6 +35230,62 @@ fn rm_instance_id_reports_the_load_time_id() {
         assert_eq!(word(&top, 28), 0);
         assert_eq!(params, 0x0006_4b1d_0c3a_5e11u64.to_le_bytes());
     }
+}
+
+/// 0x603 `NV0000_CTRL_CMD_NVD_GET_TIMESTAMP` on the client object (`cliresCtrlCmdNvdGetTimestamp_IMPL`, 620.85.02
+/// `client_resource.c:4121-4165`): the clock id is checked first, then the engine's CPU clock of that id is the
+/// timestamp. An unknown id (0xa5 from the control sweep) is INVALID_ARGUMENT and reads no clock.
+#[test]
+fn nvd_timestamp_reads_the_cpu_clock_of_the_id() {
+    use super::channel_tests::RecordingEngine;
+
+    let mut node = Box::new(Node::new());
+    let who = caller(0, false, 0);
+    let client = root(&mut node, &who);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut engine = RecordingEngine::default();
+    let mut ask = |engine: &mut RecordingEngine, id: u8| {
+        let mut params = [0xa5u8; 16];
+        params[8] = id;
+        let result = capability_control(
+            &mut node,
+            engine,
+            &call,
+            [client, client],
+            0x603,
+            &mut params,
+            &mut [],
+        );
+        (result, params)
+    };
+    for (id, clock, time) in [
+        (0, 1, 1_766_580_000_123_456u64),
+        (1, 1, 1_766_580_000_123_999),
+        (2, 2, 0x0123_4567_89ab),
+        (3, 3, 5_000_000_001),
+    ] {
+        engine.clocks = [(clock, time)].into();
+        let (result, params) = ask(&mut engine, id);
+        assert_eq!(result, 0, "id {id}");
+        assert_eq!(params[..8], time.to_le_bytes(), "id {id}");
+        assert_eq!(params[8..], [id, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]);
+        assert!(engine.clocks.is_empty());
+    }
+    for id in [4, 0x10, 0xa5, 0xff] {
+        let (result, params) = ask(&mut engine, id);
+        assert_eq!(result, 0x1f, "id {id:#x}");
+        let mut kept = [0xa5u8; 16];
+        kept[8] = id;
+        assert_eq!(params, kept, "id {id:#x}");
+    }
+    // The engine has no such clock (the kernel's adapter has no TSC off x86, SD-201).
+    let (result, params) = ask(&mut engine, 2);
+    assert_eq!(result, 0x56);
+    assert_eq!(params[..8], [0xa5; 8]);
 }
 
 #[test]
@@ -35300,4 +36203,110 @@ fn failed_control_params_stay_untouched_like_stock() {
     // GV100 keeps the extended batch's NOT_SUPPORTED, after clearing the reply.
     assert_eq!(word(&top, 28), status::NOT_SUPPORTED.0);
     assert!(!Node::params_copy_out(rm_control, &top));
+}
+
+/// `NV0080_CTRL_CMD_GPU_GET_VGX_CAPS` (1 byte) is bit 0 of fuse 0x21510. Expected bytes: stock
+/// 580.178.04 run offline on GV100 (`_nv030821rm`, then the control) with the register at 0 and 1.
+/// The GP102 reads the same register; GP100 device 0x15f0 is clear in stock's getter.
+#[test]
+fn vgx_caps_give_the_branding_fuse() {
+    use super::node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+
+    for (boot, pci, fuse, expected) in [
+        (0x1400_00a1, 0x1db5_10de, 1, 1),
+        (0x1400_00a1, 0x1db5_10de, 0, 0),
+        (0x1400_00a1, 0x1db5_10de, 0xbadf_5040, 0),
+        (0x1320_00a1, 0x1b38_10de, 1, 1),
+        (0x1300_00a1, 0x15f0_10de, 1, 0),
+    ] {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot, pci);
+        let mut values = [0u32; ATTACH_REGISTERS.len()];
+        values[ATTACH_VGX_FUSE] = fuse;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let mut params = [0xeeu8];
+        assert_eq!(
+            capability_control(
+                &mut node,
+                &mut super::channel::NoEngine,
+                &call,
+                [owner, device],
+                CMD_GPU_GET_BYTE_541D,
+                &mut params,
+                &mut [],
+            ),
+            status::OK.0
+        );
+        assert_eq!(params, [expected], "{boot:#x} {pci:#x} {fuse:#x}");
+    }
+}
+
+/// `NV0080_CTRL_CMD_MSENC_GET_CAPS_V2` (12 bytes) of a GV100. Expected bytes: stock 580.178.04
+/// run offline (`_nv037435rm` on a VBIOS with these BIT 'B' flags, `_nv046437rm`, then the control)
+/// with these values of 0x21610 and 0x22408.
+#[test]
+fn nvenc_caps_v2_of_gv100_come_from_the_fuse_the_strap_and_the_vbios() {
+    use super::node::{ATTACH_NVENC, ATTACH_REGISTERS};
+
+    let ask = |fuse: u32, strap: u32, flags: Option<u32>| {
+        let (mut node, call, owner, device, _) = pre_gsp_caps_node(0x1400_00a1, 0x1db5_10de);
+        let mut values = [0u32; ATTACH_REGISTERS.len()];
+        values[ATTACH_NVENC] = fuse;
+        values[ATTACH_NVENC + 1] = strap;
+        node.gpu_attach_registers(0, &values).unwrap();
+        let prom = flags.map(|flags| {
+            let mut rom = std::vec![0u8; 0x1000];
+            rom[0x100..0x10b].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01");
+            rom[0x10c..0x112].copy_from_slice(&[b'B', 2, 0x25, 0, 0, 2]);
+            rom[0x20c..0x210].copy_from_slice(&flags.to_le_bytes());
+            rom
+        });
+        if let Some(rom) = prom {
+            let gpu = node.gpus.facts_mut(0xb300).unwrap();
+            gpu.read_vbios_nvenc_flags(|addr| {
+                let at = addr.checked_sub(0x30_0000)? as usize;
+                Some(u32::from_le_bytes(rom.get(at..at + 4)?.try_into().unwrap()))
+            });
+        }
+        let mut params = [0xeeu8; 12];
+        let rc = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [owner, device],
+            super::ctrl_ext5::CMD_DEV_GR1B_1B02,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(params[5..], [0xee; 7]);
+        (rc, <[u8; 5]>::try_from(&params[..5]).unwrap())
+    };
+
+    for (fuse, strap, flags, expected) in [
+        (0, 0, 0, [0, 0, 0, 0, 0]),
+        (1, 0, 0, [0, 1, 0, 0, 0]),
+        (0, 0x2000_0000, 0, [0, 0, 0, 1, 0]),
+        (0, 0x8000_0000, 0, [0, 0, 1, 0, 0]),
+        (0, 0x5000_0000, 0, [0, 0, 0, 0, 0]),
+        (1, 0xf000_0000, 0, [0, 1, 1, 1, 0]),
+        (0, 0, 0x0112, [0, 0, 0, 1, 0]),
+        (0, 0, 0x0118, [0, 0, 1, 0, 0]),
+        (0, 0, 0x4110, [0, 0, 0, 0, 1]),
+        // Flags count only with bits 8..10 and bits 4..7 both non-zero.
+        (0, 0, 0x0012, [0, 0, 0, 0, 0]),
+        (0, 0, 0x0102, [0, 0, 0, 0, 0]),
+    ] {
+        let answer = ask(fuse, strap, Some(flags));
+        assert_eq!(
+            answer,
+            (status::OK.0, expected),
+            "{fuse} {strap:#x} {flags:#x}"
+        );
+    }
+    // Refused, with nothing written, while an input is not read.
+    let refused = (status::NOT_SUPPORTED.0, [0xee; 5]);
+    assert_eq!(ask(0, 0, None), refused);
+    assert_eq!(ask(0, 0, Some(u32::MAX)), refused);
+    assert_eq!(ask(0, 0, Some(0xbadf_1300)), refused);
+    assert_eq!(ask(0xbadf_5040, 0, Some(0)), refused);
+    assert_eq!(ask(0, 0xbadf_5040, Some(0)), refused);
 }

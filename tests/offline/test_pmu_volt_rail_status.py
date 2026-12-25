@@ -58,6 +58,8 @@ FUNCTIONS = [
     "pmu_volt_cached_uv_eligible",
     "retry_startup_volt",
     "runtime_startup_pmu_volt_and_pmgr",
+    "runtime_rail_uv_for_ndiv",
+    "waiting_volt_drop",
     "runtime_pmu_volt_ensure_for_ndiv",
     "runtime_pmu_volt_step_dir",
     "runtime_pmu_volt_step_live",
@@ -153,6 +155,8 @@ def extract_production(bringup_path: Path) -> str:
         if name == "retry_startup_volt":
             body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
             body = body.replace("        regs,\n", "        io,\n")
+        if name == "runtime_rail_uv_for_ndiv":
+            body = body.replace("crate::gpu::", "gpu::")
         if name == "runtime_startup_pmu_volt_and_pmgr":
             body = body.replace("crate::gpu::", "gpu::").replace("nv_rs_v100_pmu_power()", "true")
         if name == "runtime_pmu_volt_ensure_for_ndiv":
@@ -181,7 +185,7 @@ def extract_production(bringup_path: Path) -> str:
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
                   "if runtime_result.is_ok() { req_gpc } else { 0 },", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
-                  "if goes_on { init_hbm_snap.ndiv } else { 0 },"):
+                  "if goes_on && precharged {\n            init_hbm_snap.ndiv\n        } else {\n            0\n        },"):
         assert source.count(check) == 1, check
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
     start = source.index("struct RuntimeP0State {")
@@ -233,7 +237,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
         check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
-        self.assertIn("mw = pmu_power_read(&mut pio)?; " + check, source)
+        self.assertIn("let Some(mw) = pmu_power_read(&mut pio) else {", source)
+        self.assertIn("return None; }; " + check, source)
         self.assertIn("power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)", source)
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(

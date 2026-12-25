@@ -284,11 +284,13 @@ thread_local! {
     static FAN_CONTROL: Cell<bool> = const { Cell::new(true) };
     static FAN_LOGS: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
     static POWER_UPLOADS: Cell<usize> = const { Cell::new(0) };
+    static CLAMP_LOGS: RefCell<Vec<(u16, u16)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn reset_logs() {
     POWER_LOGS.with(|v| v.borrow_mut().clear());
     SCALE_LOGS.with(|v| v.borrow_mut().clear());
+    CLAMP_LOGS.with(|v| v.borrow_mut().clear());
     FORBID_SET.set(false);
 }
 
@@ -544,7 +546,9 @@ fn nv_rs_rmapi_update_power_telemetry(_: u32, _: u8, _: u64, _: u64, _: u32) {}
 
 fn nv_rs_p0_boost_log(_: u32, _: u32, _: u32) {}
 
-fn log_p0_gpc_clamp(_: u32, _: u16, _: u16) {}
+fn log_p0_gpc_clamp(_: u32, requested: u16, applied: u16) {
+    CLAMP_LOGS.with(|v| v.borrow_mut().push((requested, applied)));
+}
 
 fn runtime_ina3221_poll(_: &mut Reg, _: u32, _: u8) -> Option<u32> {
     None
@@ -605,6 +609,10 @@ struct Post {
     command: [u8; 4],
 }
 
+fn is_power_read(post: &Post) -> bool {
+    matches!(post.command, [_, _, class, 1] if class == gv100_pmu_tables::COPY_OUT.class)
+}
+
 #[derive(Clone, Copy, Debug)]
 enum SetFault {
     Reject,
@@ -660,6 +668,8 @@ struct PmuIo<'a, 'b> {
     claim_loss_on_reply: Option<ClaimLoss>,
     /// How long the PMU takes for an answer. With `None` neither an answer nor a timeout moves the clock.
     reply_ns: Option<u64>,
+    /// The same for a PWR_DEVICE copy-out, if it differs.
+    power_reply_ns: Option<u64>,
     deadline_ns: u64,
     /// The PMU answers no command after this many.
     silent_after: Option<usize>,
@@ -766,6 +776,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             copy_out_power: Vec::new(),
             claim_loss_on_reply: None,
             reply_ns: None,
+            power_reply_ns: None,
             deadline_ns: 0,
             silent_after: None,
         };
@@ -1056,7 +1067,8 @@ impl Io for PmuIo<'_, '_> {
         {
             return Ok(false);
         }
-        if let Some(reply_ns) = self.reply_ns {
+        let power = self.posts.last().is_some_and(|post| is_power_read(post));
+        if let Some(reply_ns) = self.power_reply_ns.filter(|_| power).or(self.reply_ns) {
             let at_ns = clock::NS.get() + reply_ns;
             if at_ns > self.deadline_ns {
                 return Ok(false);
@@ -2291,7 +2303,7 @@ fn pmgr_timeout_disables_polling_without_retiring_voltage_status() {
         .power_req_buf
         .borrow_mut()
         .resize(gv100_pmu_tables::REQUEST_MAX, 0);
-    *state.budget.borrow_mut() = Some(level_guard::Budget::lasting(0, 17));
+    *state.budget.borrow_mut() = Some(level_guard::Budget::lasting(0, u64::MAX));
 
     io.mode = Mode::Silent;
     assert_eq!(
@@ -2306,12 +2318,12 @@ fn pmgr_timeout_disables_polling_without_retiring_voltage_status() {
     runtime_pmu_power_poll_status(&mut io, 1, 1, gv100_pmu_tables::GROUPS.len() as u32);
     assert_eq!(*state.status_shape.borrow(), Some((1, 1)));
     assert_eq!(io.posts.len(), 4);
-    assert_eq!(*state.budget.borrow(), Some(level_guard::Budget::lasting(0, 17)));
+    assert_eq!(*state.budget.borrow(), Some(level_guard::Budget::lasting(0, u64::MAX)));
 
     io.mode = Mode::Silent;
     assert_eq!(pmu_power_read(&mut io), None);
     assert_eq!(*state.status_shape.borrow(), None);
-    assert_eq!(*state.budget.borrow(), Some(level_guard::Budget::lasting(0, 17)));
+    assert_eq!(*state.budget.borrow(), Some(level_guard::Budget::lasting(0, u64::MAX)));
     assert_eq!(io.posts.len(), 5);
     let copy_out = [
         0x18,
@@ -2634,7 +2646,8 @@ fn start_up_to(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, bool,
         clamp_notice: P0GpcClampNotice::new(),
     };
     let (raised, live) = runtime_startup_pmu_volt_and_pmgr(io, target_uv, true, &mut st, &mut Ok(()));
-    assert!(st.pmu_volt_loaded);
+    // Without a voltage to raise to, the start asks nothing of the PMU's voltage unit.
+    assert_eq!(st.pmu_volt_loaded, target_uv != 0);
     (st, raised, live)
 }
 
@@ -3032,10 +3045,10 @@ fn all_pmu_waits_of_a_tick_share_one_budget_after_a_missed_raise() {
     });
 }
 
-/// In one tick a retry raises the rail, the power reading after it gets no answer, and without a reading the governor
-/// lowers the clock and wants a lower rail. The one deadline of the tick covers all three.
+/// In one tick a retry raises the rail and the power reading after it gets no answer before the deadline of the tick.
+/// Polling stays on and the ceiling of the power limit stays, so no voltage drop follows the reading.
 #[test]
-fn a_voltage_drop_after_a_late_raise_and_a_lost_power_reading_waits_for_the_next_tick() {
+fn a_late_raise_and_a_power_reading_without_an_answer_keep_the_power_ceiling() {
     let mut seen = 0;
     for answered in 0..40 {
         runtime_case(693_750, |io| {
@@ -3052,21 +3065,112 @@ fn a_voltage_drop_after_a_late_raise_and_a_lost_power_reading_waits_for_the_next
             let safe = |io: &PmuIo<'_, '_>| {
                 pmu_volt::target_volt_uv_for_ndiv(io.registers.gpc_ndiv()) <= io.registers.rail_uv()
             };
-            if !run.volt_raised || io.state.status_shape.borrow().is_some() {
+            // Only the cases in which the reading is the first command without an answer.
+            if !run.volt_raised || !io.posts.last().is_some_and(is_power_read) || io.posts.len() - posts != answered + 1 {
                 return;
             }
             seen += 1;
-            // The drop is due, but the unanswered reading was the last command. The clock is down already.
-            assert_eq!(run.tick_aux.pending_volt_drop_uv, Some(750_000));
-            assert_eq!((io.posts.len() - posts, io.registers.rail_uv()), (answered + 1, 837_500));
-            assert!(ns >= 4 * S && io.registers.gpc_ndiv() < 148 && safe(io));
-            io.silent_after = None;
-            tick_once(io, &mut run);
-            assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (None, 750_000));
-            assert!(safe(io));
+            assert!(ns >= 4 * S && io.state.status_shape.borrow().is_some() && safe(io));
+            assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (None, 837_500));
         });
     }
     assert_eq!(seen, 1);
+}
+
+/// A Tesla on its boot rail is asked for more than that rail carries, while the power limit holds the clock lower. The
+/// request does not lift that limit, the clock goes back to what the rail carries now, and the log says once what holds
+/// the request.
+#[test]
+fn a_request_above_the_boot_rail_does_not_pass_the_power_limit() {
+    // The rail at the request, and the clock that it carries.
+    for (rail_uv, carried) in [(718_750, 172), (693_750, 148)] {
+        runtime_case(718_750, |io| {
+            let mut run = started(io, 0);
+            assert_eq!((run.volt_raised, run.boot_volt_cap, io.registers.gpc_ndiv()), (false, 172, 172));
+            io.copy_out_power = vec![(0, 400_000)];
+            while io.registers.gpc_ndiv() >= 148 {
+                seconds(io, &mut run, 1);
+            }
+            let held = io.registers.gpc_ndiv();
+            // So close below the limit the cap stays where it is.
+            io.copy_out_power = vec![(0, 299_000)];
+            io.set_synced_uv(rail_uv);
+            io.registers.gpc_writes.clear();
+            ask(|asked| asked.gpc_ndiv = 186);
+            seconds(io, &mut run, 2);
+            assert!(io.registers.gpc_writes.iter().all(|(ndiv, _)| *ndiv <= held), "{:?}", io.registers.gpc_writes);
+            assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.last_target_gpc), (held, carried));
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 20);
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (carried, rail_uv));
+            assert_eq!(CLAMP_LOGS.with(|v| v.borrow().clone()), [(186, carried)]);
+        });
+    }
+}
+
+/// The rail carries the clock that runs.
+fn assert_rail_carries_the_clock(io: &PmuIo<'_, '_>, name: &str) {
+    let (ndiv, uv) = (io.registers.gpc_ndiv(), io.registers.rail_uv());
+    assert!(pmu_volt::target_volt_uv_for_ndiv(ndiv) <= uv, "{name}: {ndiv} at {uv}");
+}
+
+/// A request for a lower clock takes the rail down after the clock, to what the new clock needs. If the driver does not
+/// know the rail, it measures it first. The lowest clock here is below the limit of the boot rail, so that the power
+/// limit does not raise it again.
+#[test]
+fn the_rail_follows_a_request_for_a_lower_clock() {
+    for (known, ndiv, uv) in [true, false]
+        .into_iter()
+        .flat_map(|known| [(186, 818_750), (172, 750_000), (140, 750_000)].map(|(ndiv, uv)| (known, ndiv, uv)))
+    {
+        runtime_case(693_750, |io| {
+            let name = format!("rail known {known}, request {ndiv}");
+            let mut run = started(io, 750_000);
+            io.copy_out_power = vec![(0, 100_000)];
+            ask(|asked| asked.gpc_ndiv = 192);
+            seconds(io, &mut run, 3);
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (192, 843_750), "{name}");
+            if !known {
+                run.tick_aux.live_volt_uv = None;
+            }
+            ask(|asked| asked.gpc_ndiv = ndiv);
+            for _ in 0..15 {
+                tick_once(io, &mut run);
+                assert_rail_carries_the_clock(io, &name);
+            }
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (ndiv, uv), "{name}");
+            for (ndiv, uv) in &io.registers.gpc_writes {
+                assert!(pmu_volt::target_volt_uv_for_ndiv(*ndiv) <= *uv, "{name}: {ndiv} at {uv}");
+            }
+        });
+    }
+}
+
+/// A voltage drop still waits, but the clock is not the one that it was for: the driver has set a higher one, or the
+/// register reads a higher one than the driver set. The rail stays up as long as that clock runs.
+#[test]
+fn a_waiting_voltage_drop_does_not_go_below_the_running_clock() {
+    for (asked_ndiv, read_ndiv) in [(192, 192), (172, 192)] {
+        runtime_case(693_750, |io| {
+            let name = format!("asked {asked_ndiv}, reads {read_ndiv}");
+            let mut run = started(io, 750_000);
+            io.copy_out_power = vec![(0, 100_000)];
+            ask(|asked| asked.gpc_ndiv = asked_ndiv);
+            seconds(io, &mut run, 3);
+            assert_eq!(io.registers.gpc_ndiv(), asked_ndiv, "{name}");
+            let request = io.registers.clocks[&GPC_REQUEST];
+            io.registers.clocks.insert(GPC_REQUEST, request & !(0x1ff << 4) | read_ndiv << 4);
+            io.set_synced_uv(843_750);
+            (run.tick_aux.live_volt_uv, run.tick_aux.pending_volt_drop_uv) = (Some(843_750), Some(750_000));
+            for _ in 0..15 {
+                tick_once(io, &mut run);
+                assert_rail_carries_the_clock(io, &name);
+            }
+            // Then the clock is the requested one, and the rail has what it needs.
+            let needed = pmu_volt::target_volt_uv_for_ndiv(asked_ndiv);
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (asked_ndiv, needed), "{name}");
+        });
+    }
 }
 
 /// A tick without time for a power reading leaves the ceiling of the power limit where it is.
@@ -3239,6 +3343,31 @@ fn a_runtime_step_counts_only_as_far_as_it_is_measured() {
             assert_eq!((io.set_rpcs.len(), io.voltage_gets), (1, 2));
         });
     }
+}
+
+#[test]
+fn the_rail_for_a_clock_follows_it_down_to_the_boot_rail() {
+    let boot = |target_uv| Some(gpu::PendingPmuVoltRestore { cur_uv: 843_750, target_uv });
+    let rail = |ndiv, override_uv, boot: Option<gpu::PendingPmuVoltRestore>| {
+        runtime_rail_uv_for_ndiv((650_000, 1_050_000), override_uv, boot.as_ref(), ndiv)
+    };
+    assert_eq!(rail(192, 0, boot(718_750)), Some(843_750));
+    assert_eq!(rail(172, 0, boot(718_750)), Some(750_000));
+    assert_eq!(rail(172, 0, None), Some(750_000));
+    // Not below the rail that the unload restores, and a fixed rail stays where it is.
+    assert_eq!(rail(172, 0, boot(768_750)), Some(768_750));
+    assert_eq!(rail(172, 850_000, boot(718_750)), Some(850_000));
+    // The floor of the VBIOS counts too, its ceiling limits both, and a fixed rail stays in the safe range.
+    assert_eq!(runtime_rail_uv_for_ndiv((762_500, 1_050_000), 0, boot(718_750).as_ref(), 172), Some(762_500));
+    assert_eq!(runtime_rail_uv_for_ndiv((650_000, 875_000), 0, boot(900_000).as_ref(), 172), Some(875_000));
+    assert_eq!(rail(172, 1_200_000, None), Some(1_050_000));
+    // The ceiling of the VBIOS refuses the clock.
+    assert_eq!(runtime_rail_uv_for_ndiv((650_000, 800_000), 0, None, 192), None);
+    // Only a rail above it has to come down. An unknown one counts as above.
+    for (live, drop) in [(Some(843_750), Some(750_000)), (None, Some(750_000)), (Some(750_000), None)] {
+        assert_eq!(waiting_volt_drop(Some(750_000), live), drop);
+    }
+    assert_eq!(waiting_volt_drop(None, Some(843_750)), None);
 }
 
 #[test]
@@ -3568,4 +3697,95 @@ fn runtime_ask_requires_clean_initial_final_and_reconciled_gets() {
             assert_eq!(io.set_rpcs.len(), get - 1);
         });
     }
+}
+
+/// Heat lowers an overclock, and ends while the rail evidence is missing (`None`) or too low. The next ordinary
+/// retune writes the capped clock and keeps it as the ceiling. The clock must still come back.
+#[test]
+fn a_held_boost_comes_back_after_the_retune_at_the_capped_clock() {
+    for (rail, silent_s) in [(None, 0), (Some(750_000), 0), (None, 10), (Some(750_000), 10)] {
+        runtime_case(693_750, |io| {
+            let case = format!("rail {rail:?}, silent {silent_s} s");
+            let mut run = started(io, 750_000);
+            ask(|asked| asked.gpc_ndiv = 190);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 10);
+            assert_eq!(io.registers.gpc_ndiv(), 190, "{case}");
+            // The power limit has lowered it a little: the retune then leaves it alone, also while hot.
+            io.copy_out_power = vec![(0, 320_000)];
+            tick_once(io, &mut run);
+            io.copy_out_power = vec![(0, 295_000)];
+            seconds(io, &mut run, 1);
+            assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.applied_gpc_ndiv), (185, 185), "{case}");
+            io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 78);
+            seconds(io, &mut run, 2);
+            assert_eq!(io.registers.gpc_ndiv(), 180, "{case}");
+            // Close to the limit: the power governor raises nothing, so the retune comes first.
+            io.copy_out_power = vec![(0, 295_000)];
+            seconds(io, &mut run, 1);
+            match rail {
+                Some(uv) => {
+                    io.set_synced_uv(uv);
+                    run.tick_aux.live_volt_uv = Some(uv);
+                }
+                None => run.tick_aux.live_volt_uv = None,
+            }
+            io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 50);
+            while run.p0_state.restore.as_ref().unwrap().tier != ThermalTier::Full {
+                tick_once(io, &mut run);
+            }
+            // The thermal step released the tier and holds the clock below the saved ceiling.
+            let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
+            assert_eq!((run.p0_state.boost_dirty, io.registers.gpc_ndiv(), max), (true, 180, 190), "{case}");
+            io.registers.gpc_writes.clear();
+            while run.p0_state.boost_dirty {
+                tick_once(io, &mut run);
+            }
+            // The retune went down to the capped clock and replaced the saved ceiling. The power step of the same tick
+            // measures the rail and goes up again, within the power ceiling of the hot spell. The target is kept.
+            let max = run.p0_state.restore.as_ref().unwrap().max_gpc_ndiv;
+            assert!(io.registers.gpc_writes.iter().any(|w| w.0 <= 172), "{case}");
+            assert_eq!((io.registers.gpc_ndiv(), max, run.tick_aux.last_target_gpc), (180, 180, 190), "{case}");
+            io.copy_out_power = vec![(0, 100_000)];
+            if silent_s != 0 {
+                io.silent_after = Some(io.posts.len());
+                seconds(io, &mut run, silent_s);
+                io.silent_after = None;
+                io.enqueue_reply(io.posts.last().unwrap().seq);
+            }
+            seconds(io, &mut run, 70);
+            assert_eq!(io.registers.gpc_ndiv(), 190, "{case}");
+            assert!(io.registers.rail_uv() >= pmu_volt::target_volt_uv_for_ndiv(190), "{case}");
+        });
+    }
+}
+
+/// After a missed raise a tick has one deadline. A power reading that it cuts short, and that would have come in the
+/// normal time of a PMU command, does not turn power polling off. A PMU that no longer answers does.
+#[test]
+fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
+    runtime_case(693_750, |io| {
+        io.set_lands = Some((718_750, 160));
+        let mut run = started(io, 750_000);
+        io.set_lands = None;
+        io.copy_out_power = vec![(0, 100_000)];
+        // The late raise of the first tick takes 1.75 s. The reading gets the rest, 2.25 s, and needs 2.5 s.
+        (io.reply_ns, io.power_reply_ns) = (Some(350_000_000), Some(2_500_000_000));
+        let posts = io.posts.len();
+        let ns = tick_once(io, &mut run);
+        let reads = io.posts[posts..].iter().filter(|post| is_power_read(post)).count();
+        assert!(run.volt_raised && reads == 1 && ns >= 4 * S, "{} {reads} {ns}", run.volt_raised);
+        // Its reply comes after the tick.
+        io.enqueue_reply(io.posts.last().unwrap().seq);
+        (io.reply_ns, io.power_reply_ns) = (None, None);
+        let posts = io.posts.len();
+        seconds(io, &mut run, 5);
+        let reads = io.posts[posts..].iter().filter(|post| is_power_read(post)).count();
+        assert!(reads > 0 && io.state.status_shape.borrow().is_some(), "power reads in the next 5 s: {reads}");
+        // Now the PMU is silent for good. A tick without voltage work gives the reading its full time, and that turns
+        // polling off.
+        (io.reply_ns, io.silent_after) = (Some(1), Some(io.posts.len()));
+        seconds(io, &mut run, 1);
+        assert_eq!(*io.state.status_shape.borrow(), None);
+    });
 }
