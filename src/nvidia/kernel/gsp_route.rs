@@ -13883,6 +13883,12 @@ pub unsafe extern "C" fn nv_rs_gpu_events_retry(
     } else {
         false
     };
+    #[cfg(not(nv_rs_edu_guest))]
+    if !node.is_null() {
+        crate::rmapi_engine::retry_maxwell_nonstall(|gpu, mask| {
+            unsafe { gpu_events(node, gpu, mask, &mut remaining) };
+        });
+    }
     let count = crate::ga10x_events::retry(
         |gpu, mask| {
             unsafe { gpu_events(node, gpu, mask, &mut remaining) };

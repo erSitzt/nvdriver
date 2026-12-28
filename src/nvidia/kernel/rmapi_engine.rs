@@ -4,7 +4,7 @@
 //! to real GV100 hardware registers (BAR0 FIFO/CCSR/runlist/preempt/timer/bus flush)
 //! and VRAM (instance blocks, USERD clear, runlist buffers, context buffers via the
 //! BAR0 PRAMIN window `0x1700` / `0x700000`, saving and restoring `0x1700`).
-use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
+use crate::irq::{IrqCallbacks, HANDLED, NONE, WAKE_THREAD};
 use crate::kernel_vec::{AutoKernelVec, KernelVec};
 use core::ffi::c_void;
 use core::sync::atomic::{fence, AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -84,6 +84,7 @@ unsafe extern "C" {
         out: *mut *mut c_void,
     ) -> i32;
     fn nv_rs_irq_bind(irq: *mut c_void, ops: *const IrqCallbacks, context: *mut c_void) -> i32;
+    fn nv_rs_rmapi_engine_events_later();
     fn nv_rs_irq_arm(irq: *mut c_void) -> i32;
     fn nv_rs_irq_quiesce(irq: *mut c_void) -> i32;
     fn nv_rs_irq_close(irq: *mut c_void) -> i32;
@@ -556,7 +557,18 @@ enum PfifoDrainResult {
 /// `LiveEngine` so `irq_adapter.c` callbacks (`mask`, `unmask`, `top`, `thread`)
 /// NEVER borrow `&mut LiveEngine` or `&LiveEngine`, eliminating aliasing UB with
 /// concurrent IRQ threads, `nv_rs_irq_quiesce`, and RMAPI ioctls.
+/// Maxwell PMC tree 1 (non-stall): status, enable, and the GM107 sources GR, CE0 and CE2 (PTOP `intr_enum`).
+const PMC_INTR_1: u32 = 0x104;
+const PMC_INTR_EN_1: u32 = 0x144;
+const PMC_INTR_MSK_1: u32 = 0x644;
+/// `(PMC bit, status register, event slot)`; slots as in `ga10x_events`.
+const MAXWELL_NONSTALL: [(u32, u32, u32); 3] =
+    [(PMC_BIT_PGRAPH, 0x40_0120, 0), (1 << 5, 0x10_4908, 1), (1 << 7, 0x10_6908, 3)];
+const MAXWELL_NONSTALL_MASK: u32 = PMC_BIT_PGRAPH | 1 << 5 | 1 << 7;
+
 struct LiveIrqContext {
+    nonstall_mask: AtomicU32,
+    nonstall_pending: AtomicU32,
     pci: AtomicPtr<c_void>,
     gpu_id: AtomicU32,
     runtime_gen: AtomicU64,
@@ -589,6 +601,8 @@ impl Drop for MmuFaultLockGuard<'_> {
 impl LiveIrqContext {
     const fn new() -> Self {
         Self {
+            nonstall_mask: AtomicU32::new(MAXWELL_NONSTALL_MASK),
+            nonstall_pending: AtomicU32::new(0),
             pci: AtomicPtr::new(core::ptr::null_mut()),
             gpu_id: AtomicU32::new(0),
             runtime_gen: AtomicU64::new(0),
@@ -709,28 +723,72 @@ impl LiveIrqContext {
         }
     }
 
-    fn top_half(&self) -> bool {
+    fn top_half(&self) -> u32 {
         if !self.armed.load(Ordering::Acquire) {
-            return false;
+            return NONE;
         }
         let pci = self.pci.load(Ordering::Acquire);
         if pci.is_null() {
-            return false;
+            return NONE;
         }
         let mut irq_io = IrqTopIo(pci);
         if self.is_maxwell.load(Ordering::Acquire) {
-            let intr = irq_io.read32(PMC_INTR_0).unwrap_or(u32::MAX);
-            if nv_rs_core::gpu::bar0_poll::is_pri_fault_word(intr)
-                || (intr & (PMC_BIT_PFIFO | PMC_BIT_PGRAPH)) == 0
-            {
-                return false;
+            use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+            let word = |v: Result<u32, NvStatus>| v.ok().filter(|v| !is_pri_fault_word(*v)).unwrap_or(0);
+            let stall = word(irq_io.read32(PMC_INTR_0)) & (PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            let pending = word(irq_io.read32(PMC_INTR_1)) & self.nonstall_mask.load(Ordering::Acquire);
+            if stall == 0 && pending == 0 {
+                return NONE;
+            }
+            if pending != 0 {
+                self.nonstall(&mut irq_io, pending);
+            }
+            if stall == 0 && irq_io.write32(XVE_EOI, 0).is_ok() {
+                return HANDLED;
             }
             let _ = irq_io.write32(PMC_INTR_EN_0, 0);
+            let _ = irq_io.write32(PMC_INTR_EN_1, 0);
             let _ = irq_io.read32(PMC_INTR_EN_0);
-            return true;
+            return WAKE_THREAD;
         }
         let servicer = self.load_servicer();
-        matches!(servicer.top_half(&mut irq_io), Ok(true))
+        if matches!(servicer.top_half(&mut irq_io), Ok(true)) {
+            WAKE_THREAD
+        } else {
+            NONE
+        }
+    }
+
+    /// Acknowledges the non-stall sources in `pending` and posts their engine events. A source without
+    /// its status bit is masked, so that it cannot storm.
+    fn nonstall(&self, irq_io: &mut IrqTopIo, pending: u32) {
+        let (mut slots, mut stuck) = (0u32, 0u32);
+        for (bit, reg, slot) in MAXWELL_NONSTALL {
+            if pending & bit == 0 {
+                continue;
+            }
+            match irq_io.read32(reg) {
+                Ok(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && v & 2 != 0 => {
+                    let _ = irq_io.write32(reg, 2);
+                    slots |= 1 << slot;
+                }
+                _ => stuck |= bit,
+            }
+        }
+        if stuck != 0 {
+            let left = self.nonstall_mask.fetch_and(!stuck, Ordering::AcqRel) & !stuck;
+            let _ = irq_io.write32(PMC_INTR_MSK_1, left);
+        }
+        #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+        if slots != 0 {
+            let rest = crate::ga10x_events::fast_post_nonstall(self.gpu_id.load(Ordering::Acquire), slots);
+            if rest != 0 {
+                self.nonstall_pending.fetch_or(rest, Ordering::AcqRel);
+                unsafe { nv_rs_rmapi_engine_events_later() };
+            }
+        }
+        #[cfg(any(test, nv_rs_edu_guest))]
+        let _ = slots;
     }
 
     #[inline(never)]
@@ -1086,10 +1144,11 @@ impl LiveIrqContext {
                     }
                     let wrote = (0..2).any(|_| {
                         io.write32(0x640, mask).is_ok()
-                            && io.write32(0x644, 0).is_ok()
+                            && io.write32(PMC_INTR_MSK_1, self.nonstall_mask.load(Ordering::Acquire)).is_ok()
                             && io.write32(0x648, 0).is_ok()
                             && io.write32(XVE_EOI, 0).is_ok()
                             && io.write32(PMC_INTR_EN_0, 1).is_ok()
+                            && io.write32(PMC_INTR_EN_1, 1).is_ok()
                     });
                     self.unlock_pmc();
                     rearmed = wrote;
@@ -1582,8 +1641,8 @@ fn mask_maxwell_and_disarm(irq: &LiveIrqContext, irq_io: &mut impl RegisterIo) -
     // - A failed mask leaves `armed` intact so the C owner's still-armed handler
     //   can continue servicing live interrupt sources without false intentional-close.
     irq.lock_pmc();
-    let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok();
-    let tree_ok = irq_io.write32(0x640, 0).is_ok();
+    let en_ok = irq_io.write32(PMC_INTR_EN_0, 0).is_ok() && irq_io.write32(PMC_INTR_EN_1, 0).is_ok();
+    let tree_ok = irq_io.write32(0x640, 0).is_ok() && irq_io.write32(PMC_INTR_MSK_1, 0).is_ok();
     let rb_ok = irq_io.read32(PMC_INTR_EN_0).is_ok_and(|v| {
         !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && (v & 1) == 0
     });
@@ -1641,7 +1700,7 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
         if irq.is_maxwell.load(Ordering::Acquire) {
             let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
             if irq_io.write32(0x640, mask).is_err()
-                || irq_io.write32(0x644, 0).is_err()
+                || irq_io.write32(PMC_INTR_MSK_1, irq.nonstall_mask.load(Ordering::Acquire)).is_err()
                 || irq_io.write32(0x648, 0).is_err()
             {
                 return -5;
@@ -1676,7 +1735,10 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
             irq.stuck_mask.fetch_and(!mask, Ordering::SeqCst);
             irq.rearm_failed.store(false, Ordering::SeqCst);
             irq.armed.store(true, Ordering::SeqCst);
-            if irq_io.write32(XVE_EOI, 0).is_err() || irq_io.write32(PMC_INTR_EN_0, 1).is_err() {
+            if irq_io.write32(XVE_EOI, 0).is_err()
+                || irq_io.write32(PMC_INTR_EN_0, 1).is_err()
+                || irq_io.write32(PMC_INTR_EN_1, 1).is_err()
+            {
                 irq.rearm_failed.store(true, Ordering::SeqCst);
                 let _ = mask_maxwell_and_disarm(irq, &mut irq_io);
                 return -5;
@@ -1720,10 +1782,17 @@ unsafe extern "C" fn live_irq_top(ctx: *mut c_void, _vector: u32) -> u32 {
             return NONE;
         }
         let irq = &*ctx.cast::<LiveIrqContext>();
-        if irq.top_half() {
-            WAKE_THREAD
-        } else {
-            NONE
+        irq.top_half()
+    }
+}
+
+/// Posts the non-stall slots that the fast path left, under `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn retry_maxwell_nonstall(mut post_now: impl FnMut(u32, u32)) {
+    for ctx in LIVE_IRQ_CONTEXTS.iter() {
+        let p = ctx.nonstall_pending.swap(0, Ordering::AcqRel);
+        if p != 0 && ctx.is_maxwell.load(Ordering::Acquire) {
+            post_now(ctx.gpu_id.load(Ordering::Acquire), p);
         }
     }
 }
@@ -3397,6 +3466,11 @@ impl LiveEngine {
             let mask = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
             self.pci_write32_checked(0x640, mask)?;
             self.pci_write32_checked(0x644, 0)?;
+            for (_, reg, _) in MAXWELL_NONSTALL {
+                self.pci_write32_checked(u64::from(reg), 2)?;
+            }
+            irq_ctx.nonstall_mask.store(MAXWELL_NONSTALL_MASK, Ordering::Release);
+            irq_ctx.nonstall_pending.store(0, Ordering::Release);
             self.pci_write32_checked(0x648, 0)?;
             let raw_pmc = self.pci_read32_checked(u64::from(PMC_INTR_0))?;
             if is_pri_fault_word(raw_pmc) {
