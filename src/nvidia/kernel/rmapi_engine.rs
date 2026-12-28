@@ -565,10 +565,13 @@ const PMC_INTR_MSK_1: u32 = 0x644;
 const MAXWELL_NONSTALL: [(u32, u32, u32); 3] =
     [(PMC_BIT_PGRAPH, 0x40_0120, 0), (1 << 5, 0x10_4908, 1), (1 << 7, 0x10_6908, 3)];
 const MAXWELL_NONSTALL_MASK: u32 = PMC_BIT_PGRAPH | 1 << 5 | 1 << 7;
+/// Empty interrupts in a row (PMC bit set, no engine status) before the sources are masked.
+const MAXWELL_NONSTALL_EMPTY_LIMIT: u32 = 1000;
 
 struct LiveIrqContext {
     nonstall_mask: AtomicU32,
     nonstall_pending: AtomicU32,
+    nonstall_empty: AtomicU32,
     pci: AtomicPtr<c_void>,
     gpu_id: AtomicU32,
     runtime_gen: AtomicU64,
@@ -603,6 +606,7 @@ impl LiveIrqContext {
         Self {
             nonstall_mask: AtomicU32::new(MAXWELL_NONSTALL_MASK),
             nonstall_pending: AtomicU32::new(0),
+            nonstall_empty: AtomicU32::new(0),
             pci: AtomicPtr::new(core::ptr::null_mut()),
             gpu_id: AtomicU32::new(0),
             runtime_gen: AtomicU64::new(0),
@@ -759,24 +763,29 @@ impl LiveIrqContext {
         }
     }
 
-    /// Acknowledges the non-stall sources in `pending` and posts their engine events. A source without
-    /// its status bit is masked, so that it cannot storm.
+    /// Acknowledges the non-stall sources in `pending` and posts their engine events. The PMC bit can
+    /// stay set for a moment after the status bit is cleared, so an empty interrupt is normal; only
+    /// [`MAXWELL_NONSTALL_EMPTY_LIMIT`] of them in a row mask the sources that have no status bit.
     fn nonstall(&self, irq_io: &mut IrqTopIo, pending: u32) {
-        let (mut slots, mut stuck) = (0u32, 0u32);
+        let (mut slots, mut empty) = (0u32, 0u32);
         for (bit, reg, slot) in MAXWELL_NONSTALL {
             if pending & bit == 0 {
                 continue;
             }
             match irq_io.read32(reg) {
                 Ok(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) && v & 2 != 0 => {
+                    // Read back, so that the clear arrives before the MSI is armed again.
                     let _ = irq_io.write32(reg, 2);
+                    let _ = irq_io.read32(reg);
                     slots |= 1 << slot;
                 }
-                _ => stuck |= bit,
+                _ => empty |= bit,
             }
         }
-        if stuck != 0 {
-            let left = self.nonstall_mask.fetch_and(!stuck, Ordering::AcqRel) & !stuck;
+        if slots != 0 {
+            self.nonstall_empty.store(0, Ordering::Relaxed);
+        } else if self.nonstall_empty.fetch_add(1, Ordering::Relaxed) >= MAXWELL_NONSTALL_EMPTY_LIMIT {
+            let left = self.nonstall_mask.fetch_and(!empty, Ordering::AcqRel) & !empty;
             let _ = irq_io.write32(PMC_INTR_MSK_1, left);
         }
         #[cfg(all(not(test), not(nv_rs_edu_guest)))]
@@ -3471,6 +3480,7 @@ impl LiveEngine {
             }
             irq_ctx.nonstall_mask.store(MAXWELL_NONSTALL_MASK, Ordering::Release);
             irq_ctx.nonstall_pending.store(0, Ordering::Release);
+            irq_ctx.nonstall_empty.store(0, Ordering::Release);
             self.pci_write32_checked(0x648, 0)?;
             let raw_pmc = self.pci_read32_checked(u64::from(PMC_INTR_0))?;
             if is_pri_fault_word(raw_pmc) {
