@@ -2926,6 +2926,8 @@ pub struct GpuFacts {
     /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
     /// used on pre-GSP GPUs to compute live core voltage from `NV_THERM_VID0_PWM`/`VID1_PWM`.
     pub vbios_volt_pwm: Option<crate::rmapi::nvml_ctrl::VbiosVoltPwmV50>,
+    /// [`crate::rmapi::nvml_ctrl::try_read_prom_gm107_gpc_volt_flag`]; `None` on other chips too.
+    pub vbios_gm107_gpc_volt: Option<bool>,
     /// Whether stock 580.178.04 builds its VOLT 3.x rail, device and policy groups from this
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
@@ -3310,6 +3312,7 @@ impl GpuFacts {
                 830_000
             },
             vbios_volt_pwm: None,
+            vbios_gm107_gpc_volt: None,
             vbios_volt3x_built: None,
             volt_legacy_block: None,
             vbios_fan_cooler_built: None,
@@ -3536,6 +3539,23 @@ impl GpuFacts {
         };
         self.live_volt_uv = uv.unwrap_or(0);
         uv.is_none()
+    }
+    /// Whether this is a GM107 (`0x110:7`).
+    pub fn is_gm107(&self) -> bool {
+        matches!(self.arch(), [0x110, 7, _])
+    }
+
+    /// The voltage part of the GPC PLL for [`crate::gpu::maxwell_clock::live_core_clocks_khz`].
+    pub fn gpc_voltage_part(&self) -> crate::gpu::maxwell_clock::GpcVoltagePart {
+        use crate::gpu::maxwell_clock::GpcVoltagePart;
+        if !self.is_gm107() || self.vbios_gm107_gpc_volt == Some(false) {
+            GpcVoltagePart::Off
+        } else if self.vbios_gm107_gpc_volt == Some(true) {
+            self.vbios_volt_pwm
+                .map_or(GpcVoltagePart::Unknown, GpcVoltagePart::On)
+        } else {
+            GpcVoltagePart::Unknown
+        }
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {

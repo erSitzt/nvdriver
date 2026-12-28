@@ -524,6 +524,10 @@ fn core_clocks(io: &mut impl Io, core: Core) -> Result<(), Error> {
     for index in [7, 8, 12, 14] {
         mask(io, 0x13_7160 + 4 * index, 0x100, 0)?;
     }
+    // No adaptive part: coefficient 0, taken over with the strobe in 0x137014 bit 7.
+    mask(io, 0x13_7014, 0x80, 0x80)?;
+    mask(io, 0x13_7010, 0x7f, 0)?;
+    mask(io, 0x13_7014, 0x80, 0)?;
     for &(pll, coefficients) in &[
         (0x13_7000, graphics),
         (0x13_7020, 0),
@@ -539,7 +543,10 @@ fn core_clocks(io: &mut impl Io, core: Core) -> Result<(), Error> {
             if !poll(io, pll, 1 << 17, 1 << 17, 2_000_000)? {
                 return Err(Error::Incomplete(pll));
             }
-            mask(io, pll, 0x10, 0x10)?;
+            // The clock readout wants bit 17, so lock detection of the graphics PLL stays on.
+            if pll != 0x13_7000 {
+                mask(io, pll, 0x10, 0x10)?;
+            }
             mask(io, pll, 4, 4)?;
         }
     }
