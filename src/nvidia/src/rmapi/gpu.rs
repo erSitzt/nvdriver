@@ -5390,6 +5390,46 @@ pub const fn is_multi_gpu_board(pci_device_id: u32, pci_subsystem_id: u32) -> bo
         || (dev_id == 0x25b6 && sub_ven == 0x10de && sub_dev == 0x14a9)
 }
 
+/// A PCIe port above a GPU, as the PCI probe saw it; all zero when there is none.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PciePort {
+    pub vendor: u16,
+    pub device: u16,
+    /// Address in the format of a GPU id: `domain << 16 | bus << 8 | device`.
+    pub id: u32,
+}
+
+impl PciePort {
+    /// `IS_SUPPORTED_PCIE_SWITCH` (`pcie_switch_ref.h`, 580.95.05).
+    const fn is_supported_switch(self) -> bool {
+        match self.vendor {
+            // BR04 and BR03
+            0x10de => self.device >> 4 == 0x05b || self.device == 0x01b3,
+            // PLX 87xx and 97xx
+            0x10b5 => matches!(self.device >> 8, 0x87 | 0x97),
+            // PMC-Sierra 85xx and 40xx
+            0x11f8 => matches!(self.device >> 8, 0x85 | 0x40),
+            // The Mellanox bridge of the A16
+            0x15b3 => self.device == 0x1976,
+            _ => false,
+        }
+    }
+}
+
+/// Board id of a GPU: its GPU id, or on a multi-GPU board the address of the upstream port of
+/// the board's PCIe switch, which all GPUs of the board share (`gpumgrUpdateBoardId_IMPL`,
+/// `gpu_mgr.c:2817`, called for multi-GPU boards only at `chipset_pcie.c:1010`, 580.95.05).
+/// `ports` are the port above the GPU and the port above that one; stock needs both to belong
+/// to a supported switch (`clFindBrdgUpstreamPort_IMPL`).
+pub const fn board_id(gpu_id: u32, multi_gpu_board: bool, ports: [PciePort; 2]) -> u32 {
+    if multi_gpu_board && ports[0].is_supported_switch() && ports[1].is_supported_switch() {
+        ports[1].id
+    } else {
+        gpu_id
+    }
+}
+
 /// 0x20800102 `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (`_nv057817rm` -> `_nv029324rm`, 564 bytes).
 pub fn gpu_info_v2(params: &mut [u8]) -> NvStatus {
     gpu_info_v2_with_pdi_and_gemini(0x0000_d2c3_d23f_25ce, false, params)

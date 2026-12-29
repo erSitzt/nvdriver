@@ -6962,6 +6962,62 @@ fn nvml_complete_parity_controls() {
     }
 }
 
+/// Stock 580.196.07 on two Tesla M10: GPUs 39:00.0 to 3c:00.0 report board id 0x3700 and GPUs
+/// 88:00.0 to 8b:00.0 report 0x8600, the upstream port of the PEX 8747 of each board.
+#[test]
+fn board_id_is_the_switch_of_a_multi_gpu_board() {
+    let port = |vendor, device, id| PciePort { vendor, device, id };
+    let plx = |id| port(0x10b5, 0x8747, id);
+    for (gpu, down) in [
+        (0x3900, 0x3808),
+        (0x3a00, 0x3809),
+        (0x3b00, 0x3810),
+        (0x3c00, 0x3811),
+    ] {
+        assert_eq!(board_id(gpu, true, [plx(down), plx(0x3700)]), 0x3700);
+    }
+    assert_eq!(board_id(0x8900, true, [plx(0x8709), plx(0x8600)]), 0x8600);
+    // A board with one GPU keeps its GPU id, also behind the same switch.
+    assert_eq!(board_id(0x3900, false, [plx(0x3808), plx(0x3700)]), 0x3900);
+    // Both ports must belong to a supported switch: root port, no port, other bridge.
+    let root = port(0x8086, 0x2030, 0x3600);
+    assert_eq!(board_id(0x3900, true, [plx(0x3808), root]), 0x3900);
+    assert_eq!(board_id(0x3900, true, [root, PciePort::default()]), 0x3900);
+    assert_eq!(board_id(0x3900, true, [PciePort::default(); 2]), 0x3900);
+}
+
+#[test]
+fn supported_switches_are_those_of_stock() {
+    let up = |vendor, device| {
+        let port = PciePort {
+            vendor,
+            device,
+            id: 0x0200,
+        };
+        board_id(0x0400, true, [port, port]) == 0x0200
+    };
+    for (vendor, device) in [
+        (0x10de, 0x05b0),
+        (0x10de, 0x05bf),
+        (0x10de, 0x01b3),
+        (0x10b5, 0x8747),
+        (0x10b5, 0x9797),
+        (0x11f8, 0x8536),
+        (0x11f8, 0x4000),
+        (0x15b3, 0x1976),
+    ] {
+        assert!(up(vendor, device), "{vendor:x}:{device:x}");
+    }
+    for (vendor, device) in [
+        (0x10de, 0x05c0),
+        (0x10b5, 0x8696),
+        (0x11f8, 0x8636),
+        (0x15b3, 0x1977),
+    ] {
+        assert!(!up(vendor, device), "{vendor:x}:{device:x}");
+    }
+}
+
 /// Stock 580.178.04 on the Quadro RTX 6000 (`10de:1e30`) answers `GPU_GET_INFOROM_OBJECT_VERSION`
 /// (`0x2080014b`): OBD 1.1, ECC 5.0, EEN 1.0 and PBL 3.0 with status OK, PWR/CFG with status
 /// `0x57` OBJECT_NOT_FOUND [T]. The generic table already matches; pin the captured answers.
