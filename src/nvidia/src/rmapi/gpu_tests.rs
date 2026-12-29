@@ -21929,7 +21929,7 @@ fn gm107_throttle_reason_words_come_from_the_board() {
 }
 
 /// `0x20800102` index `0x11` (TESLA_GRID_VWS_CAPABILITY) is 0 on GeForce products and 1 on
-/// Tesla products, which is what makes unmodified `libnvidia-ml` report the board's Product
+/// Tesla products other than the Tesla M10 (stock 580.196.07: 0 there), which is what makes unmodified `libnvidia-ml` report the board's Product
 /// Brand instead of branding every GPU as Tesla.
 #[test]
 fn gpu_info_v2_tesla_capability_follows_product_brand() {
@@ -21938,11 +21938,8 @@ fn gpu_info_v2_tesla_capability_follows_product_brand() {
     let m10 = GpuFacts::new(0x1380_00a1, 0x13bd_10de, 0x1160_10de, 0xa1);
     assert!(!p106.is_tesla_brand());
     assert!(v100.is_tesla_brand());
-    assert!(
-        m10.is_tesla_brand(),
-        "NVIDIA Tesla M10 has the vendor prefix"
-    );
-    for (facts, expected) in [(p106, 0u32), (v100, 1u32), (m10, 1u32)] {
+    assert!(!m10.is_tesla_brand());
+    for (facts, expected) in [(p106, 0u32), (v100, 1u32), (m10, 0u32)] {
         let mut query = [0u8; 564];
         query[..4].copy_from_slice(&1u32.to_le_bytes());
         query[4..8].copy_from_slice(&0x11u32.to_le_bytes());

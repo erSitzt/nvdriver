@@ -4319,15 +4319,19 @@ impl GpuFacts {
             status::INVALID_ARGUMENT
         }
     }
-    /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
+    /// The value of `0x20800102` index `0x11`: whether the board's product name is a Tesla-branded SKU. The index
     /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
     /// unmodified `libnvidia-ml` report `Product Brand: Tesla` on V100/P100 and `GeForce`
-    /// on a P106-090 (`10de:1c09`) instead of branding every GPU as Tesla.
+    /// on a P106-090 (`10de:1c09`) instead of branding every GPU as Tesla. Stock 580.196.07 answers 0 on a Tesla M10
+    /// (8 dies) and NVML then takes the brand from `0x00800294`, which is Quadro there (`brand_caps`).
     pub fn is_tesla_brand(&self) -> bool {
         use crate::le::idx::eq;
         let device = (self.pci_device_id >> 16) as u16;
         let subvendor = (self.pci_subsystem_id & 0xffff) as u16;
         let subdevice = (self.pci_subsystem_id >> 16) as u16;
+        if (device, subdevice) == (0x13bd, 0x1160) {
+            return false;
+        }
         let Some(product) = crate::hardware::product(device, subvendor, subdevice) else {
             return false;
         };
