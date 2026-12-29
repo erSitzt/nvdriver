@@ -38229,6 +38229,32 @@ fn pre_gsp_caps_node(boot0: u32, pci_id: u32) -> (Box<Node>, Call, u32, u32, u32
     (node, call, owner, device, subdevice)
 }
 
+/// `0x90e70113`, the last BBX flush: stock 580.196.07 answers `NOT_SUPPORTED` on a Tesla M10 [O].
+#[test]
+fn tesla_m10_has_no_bbx_flush_info() {
+    for (boot0, id, subsystem, want) in [
+        (0x1170_00a2, 0x13bd, 0x1160, status::NOT_SUPPORTED), // Tesla M10
+        (0x1170_00a2, 0x1380, 0, status::NOT_READY),          // GTX 750 Ti: unchanged
+        (0x1400_00a1, 0x1db5, 0x1249, status::NOT_READY),     // Tesla V100: unchanged
+    ] {
+        let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
+        let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
+        facts.pci_subsystem_id = subsystem << 16 | 0x10de;
+        let (rc, inforom) = alloc(&mut node, &call.caller, subdevice, 0x90e7, &[]);
+        assert_eq!(rc, 0, "{id:#x}");
+        let got = capability_control(
+            &mut node,
+            &mut super::channel::NoEngine,
+            &call,
+            [owner, inforom],
+            CMD_INFOROM_BBX_GET_FLUSH_INFO,
+            &mut [0; 16],
+            &mut [],
+        );
+        assert_eq!(got, want.0, "{id:#x}");
+    }
+}
+
 /// Exercise the native converter directly, without the live GSP pre-dispatch check.
 /// Stock R580 TU102/AD102 wrote eight bytes and left the header and tail intact.
 #[test]

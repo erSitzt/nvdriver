@@ -3994,6 +3994,15 @@ impl GpuFacts {
         }
     }
 
+    /// The status of `0x90e70113`, the last flush of the InfoROM's BBX object. Stock 580.196.07 answers `NOT_SUPPORTED`
+    /// on a Tesla M10 (8 dies). `NOT_READY` is the answer of the GV100, kept for every other board.
+    fn bbx_flush_status(&self) -> NvStatus {
+        match (self.pci_device_id >> 16, self.pci_subsystem_id >> 16) {
+            (0x13bd, 0x1160) => status::NOT_SUPPORTED,
+            _ => status::NOT_READY,
+        }
+    }
+
     /// Whether this is a GM107 (`0x110:7`).
     pub fn is_gm107(&self) -> bool {
         matches!(self.arch(), [0x110, 7, _])
@@ -17624,7 +17633,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 &mut gpu.locked_gpc_range,
                 params,
             ),
-            CMD_INFOROM_BBX_GET_FLUSH_INFO => NvStatus(0x55),
+            CMD_INFOROM_BBX_GET_FLUSH_INFO => gpu.bbx_flush_status(),
             CMD_GR_ECC_GET_ERRORS if gpu.counts_dram_ecc_only() => status::NOT_SUPPORTED,
             CMD_GR_ECC_GET_ERRORS => {
                 clear(params);
