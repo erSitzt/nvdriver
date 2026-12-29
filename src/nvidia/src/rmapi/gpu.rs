@@ -4597,26 +4597,27 @@ impl GpuFacts {
         self.uses_gsp_rm() || self.display_fuse.is_some_and(|fuse| fuse.display_present())
     }
     /// Whether stock gives this board virtual heads in place of a display engine (`_nv030928rm`). It decides by a list of
-    /// PCI ids (`_nv030279rm`), here the GV100 part: Tesla V100 boards, but no TITAN V and no Quadro GV100. The display
-    /// fuse must say that there is no display engine; one that was not read, or reads as a fault, says nothing.
+    /// PCI ids (`_nv030279rm`), here the GV100 and GM107 part: Tesla V100 boards and the Tesla M10, but no TITAN V and no
+    /// Quadro GV100. The display fuse must say that there is no display engine; one that was not read, or reads as a fault,
+    /// says nothing. A Tesla M10 has the fuse set (`0x21c04` = 1 on 8 dies), and stock 580.196.07 answers as for a V100.
     fn has_virtual_heads(&self) -> bool {
         let device = self.pci_device_id >> 16;
         let subsystem = self.pci_subsystem_id >> 16;
-        self.is_gv100()
+        let listed = (self.is_gv100()
+            && (matches!(device, 0x1db1 | 0x1db3..=0x1db6)
+                || (device, subsystem) == (0x1df6, 0x13d6)))
+            || (self.is_gm107() && (device, subsystem) == (0x13bd, 0x1160));
+        listed
             && self.display_fuse.is_some_and(|fuse| {
                 !crate::gpu::bar0_poll::is_pri_fault_word(fuse.fuse) && fuse.fuse & 1 != 0
             })
-            && (matches!(device, 0x1db1 | 0x1db3..=0x1db6)
-                || (device, subsystem) == (0x1df6, 0x13d6))
     }
     /// Whether the class list has `NVA083_GRID_DISPLAYLESS`. Stock's PreInit deletes the class unless the board has
-    /// virtual heads (`_nv030928rm`). Not settled, so still listed: the Tesla M10 (`10de:13bd`, subsystem `1160`), which is on
-    /// stock's board list but may have a display engine, and the chips that this rule was not read for.
+    /// virtual heads (`_nv030928rm`). Still listed on the chips that this rule was not read for.
     fn lists_displayless_class(&self) -> bool {
         !self.swept
             || !matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140)
             || self.has_virtual_heads()
-            || (self.pci_device_id >> 16, self.pci_subsystem_id >> 16) == (0x13bd, 0x1160)
     }
     /// R580 keeps GR0 unconditionally on AD10x (`gpuCheckEngineWithOrderList_KERNEL`).
     /// Other engines need the live FIFO or capability masks before filtering the database.
