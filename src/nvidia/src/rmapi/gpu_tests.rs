@@ -38165,6 +38165,8 @@ fn class_a083_is_listed_only_for_a_board_with_virtual_heads() {
         (0x1400_00a1, 0x1d81, 0, PRESENT, false),     // TITAN V
         (0x1170_00a2, 0x13bd, 0x1160, ABSENT, true),  // Tesla M10
         (0x1660_00a1, 0x2182, 0, PRESENT, true),      // GTX 1660 Ti: GSP-RM, unchanged
+        // a Tesla M10 whose display fuse is clear
+        (0x1170_00a2, 0x13bd, 0x1160, PRESENT, false),
     ] {
         let (mut node, call, owner, device, _) = pre_gsp_caps_node(boot0, id << 16 | 0x10de);
         let facts = node.gpus.facts_mut(v100(0).card.gpu_id).unwrap();
