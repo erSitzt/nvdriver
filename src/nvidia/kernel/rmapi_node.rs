@@ -9646,6 +9646,20 @@ fn legacy_pmu_i2c_carve_constraints_gp106_absent_inforom_end_to_end() {
         //    when no `OK` PBL is parsed.
         assert!(run_scan(node, &gp106_rom));
         assert!(!run_scan(node, &ri_inforom_rom));
+        // The locator admits the same record on GM107, but not on GM108 and GM204.
+        for (architecture, implementation, found) in
+            [(0x130, 6, true), (0x110, 7, true), (0x110, 8, false), (0x120, 4, false)]
+        {
+            let located = inforom::locate_pascal_ri_inforom(
+                architecture,
+                implementation,
+                probe_boot0,
+                pci,
+                false,
+            );
+            assert_eq!(matches!(located, inforom::PascalRiLocate::Found(_)), found);
+            assert_eq!(located == inforom::PascalRiLocate::Refused, !found);
+        }
 
         // 4. Bad PCI ROM image checksum fails closed.
         let mut bad_csum = gp106_rom.clone();

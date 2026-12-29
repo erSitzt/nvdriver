@@ -20615,11 +20615,12 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
         .map(|unchanged| (status::NOT_SUPPORTED.0, unchanged.to_vec()));
     assert_eq!(objects, refused);
 
-    // Every Pascal board answers from a file system that its `RI` record located, and as before
-    // without one. Maxwell keeps its answers even with one in its facts.
+    // GM107 and every Pascal board answer from a file system that the `RI` record located, and as
+    // before without one. GM204 keeps its answers even with one in its facts.
     for (boot0, pci, answers_from_it) in [
         (0x1300_00a1, 0x15f7_10de, true),
         (0x1320_00a1, 0x1b06_10de, true),
+        (0x1170_00a2, 0x13bd_10de, true), // GM107, Tesla M10
         (0x1240_00a1, 0x13c2_10de, false),
     ] {
         let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
@@ -44175,7 +44176,7 @@ fn fabric_probe_info_writes_only_the_state() {
 }
 
 /// `0x208f1105` on the diag object: stock's two answers (`_nv022589rm`, run offline: result 2 or 3, second word 0)
-/// where the InfoROM read decided on Pascal or GV100, and the fixed refusal everywhere else.
+/// where the InfoROM read decided on GM107, Pascal or GV100, and the fixed refusal everywhere else.
 #[test]
 fn inforom_checksum_validation_answers_only_what_the_read_decided() {
     let leak = |checksums_ok| {
@@ -44183,11 +44184,12 @@ fn inforom_checksum_validation_answers_only_what_the_read_decided() {
         ir.checksums_ok = checksums_ok;
         &*Box::leak(Box::new(ir))
     };
-    // A Tesla P4, a V100, a GM107 and a GA102.
+    // A Tesla P4, a V100, a Tesla M10 (GM107; stock answers 2 there), a GM204 and a GA102.
     for (boot0, pci, read) in [
         (0x1340_00a1, 0x1bb3_10de, true),
         (0x1400_00a1, 0x1db5_10de, true),
-        (0x1170_00a2, 0x1380_10de, false),
+        (0x1170_00a2, 0x13bd_10de, true),
+        (0x1240_00a1, 0x13c2_10de, false),
         (0x1720_00a1, 0x2204_10de, false),
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
