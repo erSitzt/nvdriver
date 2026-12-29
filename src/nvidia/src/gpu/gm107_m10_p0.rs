@@ -543,10 +543,7 @@ fn core_clocks(io: &mut impl Io, core: Core) -> Result<(), Error> {
             if !poll(io, pll, 1 << 17, 1 << 17, 2_000_000)? {
                 return Err(Error::Incomplete(pll));
             }
-            // The clock readout wants bit 17, so lock detection of the graphics PLL stays on.
-            if pll != 0x13_7000 {
-                mask(io, pll, 0x10, 0x10)?;
-            }
+            // Lock detection stays on, as on stock: the clock readout wants bit 17.
             mask(io, pll, 4, 4)?;
         }
     }
