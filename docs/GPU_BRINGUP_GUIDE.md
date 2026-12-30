@@ -283,9 +283,13 @@ for line in sys.stdin:
 # is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
 # a GPU, until that GPU is unplugged or the host reboots.
 if [ -d /sys/module/nvidia_rs_dma_retention ]; then
-  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko /tmp/dma_retention.note
-  sudo cmp -s /tmp/dma_retention.note /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id ||
-    { echo "nvidia_rs_dma_retention build-id differs from the new build: see the comment above" >&2; exit 1; }
+  note_dir=$(mktemp -d) || exit 1
+  note_ok=no
+  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
+    sudo cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id && note_ok=yes
+  rm -rf "$note_dir"
+  [ "$note_ok" = yes ] ||
+    { echo "nvidia_rs_dma_retention build-id differs from the new build or cannot be read: see the comment above" >&2; exit 1; }
 else
   sudo insmod kernel-open/nvidia_rs_dma_retention.ko
 fi
@@ -379,9 +383,13 @@ stage3b_fail() {
 # is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
 # a GPU, until that GPU is unplugged or the host reboots.
 if [ -d /sys/module/nvidia_rs_dma_retention ]; then
-  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko /tmp/dma_retention.note
-  cmp -s /tmp/dma_retention.note /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id ||
-    { echo "nvidia_rs_dma_retention build-id differs from the new build: see the comment above" >&2; exit 1; }
+  note_dir=$(mktemp -d) || exit 1
+  note_ok=no
+  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
+    cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id && note_ok=yes
+  rm -rf "$note_dir"
+  [ "$note_ok" = yes ] ||
+    { echo "nvidia_rs_dma_retention build-id differs from the new build or cannot be read: see the comment above" >&2; exit 1; }
 else
   insmod kernel-open/nvidia_rs_dma_retention.ko
 fi
