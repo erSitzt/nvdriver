@@ -188,6 +188,10 @@ sudo sh tools/sign_modules.sh kernel-open/nvidia_rs_dma_retention.ko kernel-open
 
 The script uses the default MOK paths; set `MOK_KEY` and `MOK_CERT` if your keys are elsewhere
 ([docs/INSTALL.md](INSTALL.md) Step 3). The build-only steps do not sign, and the kernel refuses an unsigned module.
+On NixOS `/lib/modules/<kver>/build` is not populated, so the script cannot find `sign-file` and exits with an error.
+Point it at the kernel development tree that contains `scripts/sign-file`, for example
+`sudo KERNEL_OUTPUT=<path-to-kernel-dev> sh tools/sign_modules.sh ...`, or sign the modules by the signing steps in
+[docs/INSTALL.md](INSTALL.md) Step 3 instead.
 Then stop the GPU users, pause udev so that it does not load the stock
 driver again, and swap the modules:
 
