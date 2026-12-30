@@ -192,28 +192,35 @@ On NixOS `/lib/modules/<kver>/build` is not populated, so the script cannot find
 Point it at the kernel development tree that contains `scripts/sign-file`, for example
 `sudo KERNEL_OUTPUT=<path-to-kernel-dev> sh tools/sign_modules.sh ...`, or sign the modules by the signing steps in
 [docs/INSTALL.md](INSTALL.md) Step 3 instead.
-Then stop the GPU users, pause udev so that it does not load the stock
-driver again, and swap the modules:
+Then load the helper module. If this step prints an error, stop here: the stock driver is still in place.
 
 ```sh
-sudo udevadm settle --timeout=10 && sudo udevadm control --stop-exec-queue
-sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia
 # nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
 # A helper from an earlier build stays loaded. srcversion can match after a rebuild with other flags, so compare the
 # GNU build-id as well. If the two differ, or the build-id cannot be read, stop. `sudo rmmod nvidia_rs_dma_retention`
 # is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
 # a GPU, until that GPU is unplugged or the host reboots.
-if [ -d /sys/module/nvidia_rs_dma_retention ]; then
-  note_dir=$(mktemp -d) || exit 1
-  note_ok=no
-  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
-    sudo cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id && note_ok=yes
-  rm -rf "$note_dir"
-  [ "$note_ok" = yes ] ||
-    { echo "nvidia_rs_dma_retention build-id differs from the new build or cannot be read: see the comment above" >&2; exit 1; }
-else
-  sudo insmod kernel-open/nvidia_rs_dma_retention.ko
-fi
+(
+  if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+    note_dir=$(mktemp -d) || exit 1
+    note_ok=no
+    objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko "$note_dir/dma_retention.note" &&
+      sudo cmp -s "$note_dir/dma_retention.note" /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id && note_ok=yes
+    rm -rf "$note_dir"
+    [ "$note_ok" = yes ] ||
+      { echo "nvidia_rs_dma_retention build-id differs from the new build or cannot be read: see the comment above" >&2; exit 1; }
+  else
+    sudo insmod kernel-open/nvidia_rs_dma_retention.ko
+  fi
+)
+```
+
+Now stop the GPU users, pause udev so that it does not load the stock
+driver again, and swap the modules:
+
+```sh
+sudo udevadm settle --timeout=10 && sudo udevadm control --stop-exec-queue
+sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia
 sudo insmod kernel-open/nvidia_rs.ko \
   pci_target=0000:01:00.0 runtime_engines=1 ga10x_gsp=1 \
   driver_version=580.178.04 uvm_sysfs_compat=1
