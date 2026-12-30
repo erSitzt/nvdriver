@@ -278,6 +278,10 @@ for line in sys.stdin:
 }
 
 # nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+# A helper from an earlier build stays loaded, and the next line then skips the new one. After a rebuild compare
+# /sys/module/nvidia_rs_dma_retention/srcversion with `modinfo -F srcversion kernel-open/nvidia_rs_dma_retention.ko`.
+# If they differ, `sudo rmmod nvidia_rs_dma_retention` first, while nvidia_rs is not loaded. If it is in use, stop and
+# do not force it: it still holds DMA memory of a GPU, until that GPU is unplugged or the host reboots.
 [ -d /sys/module/nvidia_rs_dma_retention ] || sudo insmod kernel-open/nvidia_rs_dma_retention.ko
 sudo insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
@@ -364,6 +368,10 @@ stage3b_fail() {
 }
 
 # nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+# A helper from an earlier build stays loaded, and the next line then skips the new one. After a rebuild compare
+# /sys/module/nvidia_rs_dma_retention/srcversion with `modinfo -F srcversion kernel-open/nvidia_rs_dma_retention.ko`.
+# If they differ, `sudo rmmod nvidia_rs_dma_retention` first, while nvidia_rs is not loaded. If it is in use, stop and
+# do not force it: it still holds DMA memory of a GPU, until that GPU is unplugged or the host reboots.
 [ -d /sys/module/nvidia_rs_dma_retention ] || insmod kernel-open/nvidia_rs_dma_retention.ko
 insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
