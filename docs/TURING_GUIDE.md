@@ -180,8 +180,15 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
 First build `kernel-open/nvidia_rs.ko` and `kernel-open/nvidia_rs_dma_retention.ko` with the build-only steps in
 [docs/INSTALL.md](INSTALL.md#option-b-build-only--safe-offline-verification-does-not-touch-your-running-gpu)
 (`cargo test --workspace --lib` and `make modules`); the manual load below needs both files. With Secure Boot
-on, sign both modules with an enrolled key first ([docs/INSTALL.md](INSTALL.md) Step 3): the build-only steps do not,
-and the kernel refuses an unsigned module. Then stop the GPU users, pause udev so that it does not load the stock
+on, sign both modules with an enrolled key first:
+
+```sh
+sudo sh tools/sign_modules.sh kernel-open/nvidia_rs_dma_retention.ko kernel-open/nvidia_rs.ko
+```
+
+The script uses the default MOK paths; set `MOK_KEY` and `MOK_CERT` if your keys are elsewhere
+([docs/INSTALL.md](INSTALL.md) Step 3). The build-only steps do not sign, and the kernel refuses an unsigned module.
+Then stop the GPU users, pause udev so that it does not load the stock
 driver again, and swap the modules:
 
 ```sh
