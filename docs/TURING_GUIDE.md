@@ -177,16 +177,18 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
 
 ### Option B — manual load for development or a single test
 
-First build `kernel-open/nvidia_rs.ko` with the build-only steps in
+First build `kernel-open/nvidia_rs.ko` and `kernel-open/nvidia_rs_dma_retention.ko` with the build-only steps in
 [docs/INSTALL.md](INSTALL.md#option-b-build-only--safe-offline-verification-does-not-touch-your-running-gpu)
-(`cargo test --workspace --lib` and `make modules`); the manual load below needs that file. With Secure Boot
-on, sign the module with an enrolled key first ([docs/INSTALL.md](INSTALL.md) Step 3): the build-only steps do not,
+(`cargo test --workspace --lib` and `make modules`); the manual load below needs both files. With Secure Boot
+on, sign both modules with an enrolled key first ([docs/INSTALL.md](INSTALL.md) Step 3): the build-only steps do not,
 and the kernel refuses an unsigned module. Then stop the GPU users, pause udev so that it does not load the stock
 driver again, and swap the modules:
 
 ```sh
 sudo udevadm settle --timeout=10 && sudo udevadm control --stop-exec-queue
 sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia
+# nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+[ -d /sys/module/nvidia_rs_dma_retention ] || sudo insmod kernel-open/nvidia_rs_dma_retention.ko
 sudo insmod kernel-open/nvidia_rs.ko \
   pci_target=0000:01:00.0 runtime_engines=1 ga10x_gsp=1 \
   driver_version=580.178.04 uvm_sysfs_compat=1

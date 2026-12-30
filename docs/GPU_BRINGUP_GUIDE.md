@@ -277,6 +277,8 @@ for line in sys.stdin:
 " "$DMESG_START_TS"
 }
 
+# nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+[ -d /sys/module/nvidia_rs_dma_retention ] || sudo insmod kernel-open/nvidia_rs_dma_retention.ko
 sudo insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
   driver_version=580.178.04 \
@@ -361,6 +363,8 @@ stage3b_fail() {
   exit 1
 }
 
+# nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
+[ -d /sys/module/nvidia_rs_dma_retention ] || insmod kernel-open/nvidia_rs_dma_retention.ko
 insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
   driver_version=580.178.04 \
