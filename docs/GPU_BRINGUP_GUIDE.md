@@ -278,11 +278,17 @@ for line in sys.stdin:
 }
 
 # nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
-# A helper from an earlier build stays loaded, and the next line then skips the new one. After a rebuild compare
-# /sys/module/nvidia_rs_dma_retention/srcversion with `modinfo -F srcversion kernel-open/nvidia_rs_dma_retention.ko`.
-# If they differ, `sudo rmmod nvidia_rs_dma_retention` first, while nvidia_rs is not loaded. If it is in use, stop and
-# do not force it: it still holds DMA memory of a GPU, until that GPU is unplugged or the host reboots.
-[ -d /sys/module/nvidia_rs_dma_retention ] || sudo insmod kernel-open/nvidia_rs_dma_retention.ko
+# A helper from an earlier build stays loaded. srcversion can match after a rebuild with other flags, so compare the
+# GNU build-id as well. If the two differ, or the build-id cannot be read, stop. `sudo rmmod nvidia_rs_dma_retention`
+# is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
+# a GPU, until that GPU is unplugged or the host reboots.
+if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko /tmp/dma_retention.note
+  sudo cmp -s /tmp/dma_retention.note /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id ||
+    { echo "nvidia_rs_dma_retention build-id differs from the new build: see the comment above" >&2; exit 1; }
+else
+  sudo insmod kernel-open/nvidia_rs_dma_retention.ko
+fi
 sudo insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
   driver_version=580.178.04 \
@@ -368,11 +374,17 @@ stage3b_fail() {
 }
 
 # nvidia_rs.ko imports symbols from this helper module, and insmod resolves no dependencies.
-# A helper from an earlier build stays loaded, and the next line then skips the new one. After a rebuild compare
-# /sys/module/nvidia_rs_dma_retention/srcversion with `modinfo -F srcversion kernel-open/nvidia_rs_dma_retention.ko`.
-# If they differ, `sudo rmmod nvidia_rs_dma_retention` first, while nvidia_rs is not loaded. If it is in use, stop and
-# do not force it: it still holds DMA memory of a GPU, until that GPU is unplugged or the host reboots.
-[ -d /sys/module/nvidia_rs_dma_retention ] || insmod kernel-open/nvidia_rs_dma_retention.ko
+# A helper from an earlier build stays loaded. srcversion can match after a rebuild with other flags, so compare the
+# GNU build-id as well. If the two differ, or the build-id cannot be read, stop. `rmmod nvidia_rs_dma_retention`
+# is safe only while nvidia_rs is not loaded. If the helper is in use, do not force it: it still holds DMA memory of
+# a GPU, until that GPU is unplugged or the host reboots.
+if [ -d /sys/module/nvidia_rs_dma_retention ]; then
+  objcopy -O binary --only-section=.note.gnu.build-id kernel-open/nvidia_rs_dma_retention.ko /tmp/dma_retention.note
+  cmp -s /tmp/dma_retention.note /sys/module/nvidia_rs_dma_retention/notes/.note.gnu.build-id ||
+    { echo "nvidia_rs_dma_retention build-id differs from the new build: see the comment above" >&2; exit 1; }
+else
+  insmod kernel-open/nvidia_rs_dma_retention.ko
+fi
 insmod kernel-open/nvidia_rs.ko \
   "pci_target=$BDF" \
   driver_version=580.178.04 \
