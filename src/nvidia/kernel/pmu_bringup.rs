@@ -5212,7 +5212,7 @@ fn run_runtime_engines(
                                             regs.pci_token(),
                                             tick_aux.live_mclk_khz,
                                             hw_util,
-                                            hw_power_mw,
+                                            hw_power_mw.map(Into::into),
                                             tick_aux.live_volt_uv,
                                             false,
                                         );
@@ -5570,7 +5570,7 @@ fn runtime_init_tick_aux(
             io.registers.pci_token(),
             hbm_session.current_khz,
             None,
-            init_power_mw,
+            init_power_mw.map(Into::into),
             live_volt_uv,
             true,
         );

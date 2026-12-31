@@ -5404,6 +5404,11 @@ impl<T> VbiosTableStorage<T> {
     }
 }
 
+/// A handle to the live topology table of a GPU. It takes only the lock of the table pool.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) type PowerTopologyRef =
+    nv_rs_core::rmapi::nvml_ctrl::VbiosTableRef<nv_rs_core::rmapi::nvml_ctrl::VbiosPowerTopology>;
+
 #[cfg(not(nv_rs_edu_guest))]
 type VbiosPowerTopologyStorage = VbiosTableStorage<nv_rs_core::rmapi::nvml_ctrl::VbiosPowerTopology>;
 
@@ -10950,7 +10955,7 @@ pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,
     hw_util: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>,
-    hw_power_mw: Option<u32>,
+    hw_power: Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower>,
     hw_volt_uv: Option<u32>,
     blocking_node_lock: bool,
 ) {
@@ -11171,9 +11176,10 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_gpu_util_pct = u;
             u
         };
-        let power_mw =
-            hw_power_mw.filter(|&mw| nv_rs_core::gpu::thermal_power::is_valid_power_mw(mw));
+        let power = hw_power.filter(|p| nv_rs_core::gpu::thermal_power::is_valid_power_mw(p.mw));
+        let power_mw = power.map(|p| p.mw);
         f.live_power_mw = power_mw.unwrap_or(0);
+        f.live_power_inputs = power.and_then(|p| p.inputs);
         let sampled_power_mw = power_mw.filter(|_| f.is_physical());
         #[cfg(test)]
         let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok);
@@ -11897,11 +11903,11 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         assert_eq!(idx::u32(&clocks, 8 + 0x24), 850_000);
 
         fixture_mmio_set(0x9400, 0x6000_0000);
-        update_live_telemetry(pci, 850_000, None, Some(42_000), None, true);
+        update_live_telemetry(pci, 850_000, None, Some(42_000.into()), None, true);
         fixture_mmio_set(0x9400, 0x7000_0000);
-        update_live_telemetry(pci, 850_000, None, Some(0), None, true);
+        update_live_telemetry(pci, 850_000, None, Some(0.into()), None, true);
         fixture_mmio_set(0x9400, 0x21);
-        update_live_telemetry(pci, 850_000, None, Some(43_000), None, true);
+        update_live_telemetry(pci, 850_000, None, Some(43_000.into()), None, true);
         let mut powers = [0u8; 1928];
         let log = (*node).gpus.power_log(gv100).unwrap();
         assert_eq!(log.reply(&mut powers).0, 0);
@@ -11912,11 +11918,11 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
         let gp104 = add_test_gpu(node, 7, 0x1bb3, 0x1340_00a1);
         nv_rs_test_pci_gpu_id_set(gp104);
         fixture_mmio_set(0x9400, 0x8000_0000);
-        update_live_telemetry(pci, 0, None, Some(24_620), None, true);
+        update_live_telemetry(pci, 0, None, Some(24_620.into()), None, true);
         fixture_mmio_set(0x9400, 0x9000_0000);
-        update_live_telemetry(pci, 0, None, Some(0), None, true);
+        update_live_telemetry(pci, 0, None, Some(0.into()), None, true);
         fixture_mmio_set(0x9400, 0x21);
-        update_live_telemetry(pci, 0, None, Some(25_100), None, true);
+        update_live_telemetry(pci, 0, None, Some(25_100.into()), None, true);
         let log = (*node).gpus.power_log(gp104).unwrap();
         assert_eq!(log.reply(&mut powers).0, 0);
         assert_eq!(idx::u32(&powers, 4), 16);
@@ -11925,7 +11931,10 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
 
         (*node).gpus.facts_mut(gp104).unwrap().props.is_virtual = true;
         fixture_mmio_set(0x9400, 0xa000_0000);
-        update_live_telemetry(pci, 0, None, Some(26_000), None, true);
+        let inputs = nv_rs_core::rmapi::nvml_ctrl::PowerInputs { device: 0, mw: [Some(20_000), None, None] };
+        let measured = nv_rs_core::rmapi::nvml_ctrl::BoardPower { mw: 26_000, inputs: Some(inputs) };
+        update_live_telemetry(pci, 0, None, Some(measured), None, true);
+        assert_eq!((*node).gpus.facts(gp104).unwrap().live_power_inputs, Some(inputs));
         let log = (*node).gpus.power_log(gp104).unwrap();
         assert_eq!(log.reply(&mut powers).0, 0);
         assert_eq!(idx::u32(&powers, 4), 16);
@@ -12034,14 +12043,15 @@ fn the_shared_pwm_pair_is_a_fan_speed_on_every_chip_but_gv100() {
     }
 }
 
-/// Returns the VBIOS-discovered INA3221 configuration for `pci`, acquiring
+/// Returns the VBIOS-discovered INA3221 configuration for `pci` and the live topology table that
+/// makes the board power from its inputs, acquiring
 /// `nv_rs_rmapi_node_lock` (after the caller's `nv_rs_rm_api_lock`) so concurrent
 /// GPU removal cannot race with reading `node.gpus`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn legacy_ina3221_config(
     pci: *mut core::ffi::c_void,
-) -> Option<nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221> {
+) -> Option<(nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221, Option<PowerTopologyRef>)> {
     // SAFETY: A non-null PCI handle is live by contract. The caller holds the RM API lock
     // and the node lock protects the facts read.
     unsafe {
@@ -12059,7 +12069,7 @@ pub(crate) unsafe fn legacy_ina3221_config(
             (*RMAPI_NODE_PTR)
                 .gpus
                 .facts(gpu_id)
-                .and_then(|f| f.vbios_ina3221)
+                .and_then(|f| Some((f.vbios_ina3221?, f.vbios_pwr_topology)))
         };
         nv_rs_rmapi_node_unlock();
         cfg
