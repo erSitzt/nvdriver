@@ -3039,9 +3039,8 @@ static inline bool nv_rs_pat_wc_supported(void)
 {
 #if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
 #ifdef KBUILD_MODNAME
-    /* pat_enabled() is EXPORT_SYMBOL_GPL, and the WC page pool has no module-side page conversion
-     * (nv_rs_rmapi_os_pages_wc is a stub on x86), so module builds keep the UC allocation path. */
-    return false;
+    /* pat_enabled() is EXPORT_SYMBOL_GPL. Without PAT the kernel encodes WC as UC-. */
+    return cachemode2protval(_PAGE_CACHE_MODE_WC) != cachemode2protval(_PAGE_CACHE_MODE_UC_MINUS);
 #else
     return pat_enabled();
 #endif
@@ -4341,7 +4340,7 @@ bool nv_rs_rmapi_os_pages_uc(struct page **pages, u64 count)
 bool nv_rs_rmapi_os_pages_wc(struct page **pages, u64 count)
 {
 #if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
-    return false; /* pat_enabled() is EXPORT_SYMBOL_GPL */
+    return nv_rs_pat_wc_supported() && count <= INT_MAX && set_pages_array_wc(pages, (int)count) == 0;
 #else
     (void)pages;
     (void)count;
