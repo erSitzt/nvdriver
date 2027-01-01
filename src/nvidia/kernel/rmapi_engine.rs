@@ -10381,7 +10381,9 @@ impl LiveEngine {
         };
         let faulting = |inst| is_faulting_context.is_some_and(|f| f(inst));
         let intr_en = self.rd32(0x2140);
+        // The reset would erase a PGRAPH exception that is not captured yet.
         if intr_en == u32::MAX
+            || self.rc_shared_gr_capture_vetoed
             || self.rd32(TSG_PREEMPT_REG) & TSG_PREEMPT_PENDING == 0
             || !nv_rs_core::gpu::gr_golden::rc_may_reset_shared_gr(
                 sole,
@@ -39839,10 +39841,14 @@ mod tests {
         assert!(eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
         assert_eq!((calls(), acked()), (1, (1, 0)));
 
-        // Another group is on the engine, or the preempt is done by now: no reset.
+        // Another group is on the engine, a PGRAPH exception is not captured yet, or the preempt is
+        // done by now: no reset.
         arm(0);
         pending_for(5_000);
         assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &|_| false));
+        eng.rc_shared_gr_capture_vetoed = true;
+        assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
+        eng.rc_shared_gr_capture_vetoed = false;
         pending_for(0);
         assert!(!eng.rc_recover_preempt_timeout_for_context(0x100, 0, false, &is_faulting));
         assert_eq!((calls(), acked()), (0, (0, 0)));
