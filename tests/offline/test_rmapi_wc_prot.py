@@ -46,8 +46,9 @@ static inline unsigned long cachemode2protval(enum page_cache_mode mode)
 """ + "\n\n".join(functions) + """
 int main(void)
 {
+    /* Module builds keep the UC allocation path, with and without PAT. */
     pat = true;
-    assert(nv_rs_pat_wc_supported());
+    assert(!nv_rs_pat_wc_supported());
     /* The old cache bits go away, all other bits stay. */
     assert(pgprot_val(nv_rs_rmapi_wc_prot(__pgprot(0x8000000000000027UL | 0x10UL))) == (0x8000000000000027UL | 0x08UL));
     pat = false;
