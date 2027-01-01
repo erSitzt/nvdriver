@@ -339,7 +339,7 @@ Existing entries keep their original numbers.
   (`MAXWELL_PREEMPT_RETRY_US`), until it is seen gone. On Pascal the recovery after a GPU fault
   waits 50 ms from the start (`preempt_faulted_group`): it clears the fault only after this wait,
   and #2037 reports a GP107 on which a channel behind a fault was never preempted.
-- **Why.** GM107 stops compute only when the running grid has ended. Pascal
+- **Why.** GM107 stops compute only between thread blocks. Pascal
   without CILP (nvdriver does not turn it on) stops a kernel between thread blocks only, so a long
   one also holds its group (#996: a GP100 and two GP102 boards). The teardown releases the group's
   memory after the wait, so a wait that ends early leaves the grid on freed memory. One teardown
@@ -360,7 +360,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** Uses the order of nouveau's `nvkm_runl_rc`. It holds runlist 0, acknowledges a pending scheduling
   error (`0x2100` bit 8), faults the engine through `0x2a30`, resets PGRAPH, starts its Falcons again from the
   netlist of the start, clears `0x262c` and releases the runlist. This runs only when the group is on the
-  graphics engine, and also when nvidia-uvm stops a channel. GPUs are recovered one after the other.
+  graphics engine, and also when nvidia-uvm stops a channel. There it runs too when an MMU fault has stopped the
+  engine (`0x262c` bit 0): the preempt is done at once then. GPUs are recovered one after the other.
 - **Why:** The memory of the group goes away after the wait. A grid that still runs then faults, runlist 0 stays
   blocked in `0x262c`, and every later program on the die fails until a reset of the GPU.
 - **Stock's likely reason:** Unknown, its sequence was not observed.
