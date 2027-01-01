@@ -3039,7 +3039,8 @@ static inline bool nv_rs_pat_wc_supported(void)
 {
 #if defined(CONFIG_X86) && defined(NV_RS_HAVE_PAT_WC_POOL)
 #ifdef KBUILD_MODNAME
-    return false; /* pat_enabled() is EXPORT_SYMBOL_GPL */
+    /* pat_enabled() is EXPORT_SYMBOL_GPL. Without PAT the kernel encodes WC as UC-. */
+    return cachemode2protval(_PAGE_CACHE_MODE_WC) != cachemode2protval(_PAGE_CACHE_MODE_UC_MINUS);
 #else
     return pat_enabled();
 #endif
@@ -7521,13 +7522,13 @@ void nv_rs_rmapi_os_release_retained(u64 token)
         nv_rs_rmapi_alloc_destroy(ptr, charge);
 }
 
-/* Write-combined protection for `prot`. x86 uses pgprot_noncached() because pgprot_writecombine() is
- * EXPORT_SYMBOL_GPL there; other architectures keep true write-combining (on arm64 pgprot_noncached()
- * selects Device-nGnRnE, which disables write merging and requires strict alignment). */
+/* Write-combined protection for `prot`. On x86 pgprot_writecombine() is EXPORT_SYMBOL_GPL, so a module build
+ * makes the same value from cachemode2protval(), as nvidia-drm does (SD-5246). Uncached is no substitute: the
+ * CPU fills the copy buffers of libcuda through these mappings. */
 static pgprot_t nv_rs_rmapi_wc_prot(pgprot_t prot)
 {
-#ifdef CONFIG_X86
-    return pgprot_noncached(prot);
+#if defined(CONFIG_X86) && defined(KBUILD_MODNAME)
+    return __pgprot((pgprot_val(prot) & ~_PAGE_CACHE_MASK) | cachemode2protval(_PAGE_CACHE_MODE_WC));
 #else
     return pgprot_writecombine(prot);
 #endif
