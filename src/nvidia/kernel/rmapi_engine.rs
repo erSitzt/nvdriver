@@ -39849,7 +39849,13 @@ mod tests {
         for (group, resets) in [(6, 1), (7, 0)] {
             arm(0);
             pending_for(limit + 5_000);
-            let _ = eng.evict_ctx_checked(0x100, group, 0x10, instance);
+            // The frozen clock keeps the preempt pending after the reset, so the evict still
+            // reports the timeout; only the reset tells the two groups apart.
+            assert_eq!(
+                eng.evict_ctx_checked(0x100, group, 0x10, instance),
+                status::TIMEOUT,
+                "{group}"
+            );
             assert_eq!((calls(), acked()), (resets, (resets, 0)), "{group}");
         }
 
