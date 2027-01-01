@@ -39846,16 +39846,10 @@ mod tests {
 
         // The stop of nvidia-uvm: group 6 is on the engine, group 7 is not.
         let limit = u64::from(MAXWELL_PREEMPT_LIMIT_US);
-        for (group, resets) in [(6, 1), (7, 0)] {
+        for (group, resets, evicted) in [(6, 1, status::OK), (7, 0, status::TIMEOUT)] {
             arm(0);
             pending_for(limit + 5_000);
-            // The frozen clock keeps the preempt pending after the reset, so the evict still
-            // reports the timeout; only the reset tells the two groups apart.
-            assert_eq!(
-                eng.evict_ctx_checked(0x100, group, 0x10, instance),
-                status::TIMEOUT,
-                "{group}"
-            );
+            assert_eq!(eng.evict_ctx_checked(0x100, group, 0x10, instance), evicted);
             assert_eq!((calls(), acked()), (resets, (resets, 0)), "{group}");
         }
 
