@@ -39,7 +39,6 @@ typedef struct { unsigned long pgprot; } pgprot_t;
 #define __pgprot(v) ((pgprot_t){ (v) })
 #define _PAGE_CACHE_MASK 0x98UL
 enum page_cache_mode { _PAGE_CACHE_MODE_WC = 1, _PAGE_CACHE_MODE_UC_MINUS = 2 };
-static inline pgprot_t pgprot_noncached(pgprot_t p) { return __pgprot(pgprot_val(p) | 0x10UL); }
 static bool pat;
 /* arch/x86/mm/init.c: PWT is WC with PAT; without PAT, WC has the UC- encoding (PCD). */
 static inline unsigned long cachemode2protval(enum page_cache_mode mode)
