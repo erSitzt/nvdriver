@@ -8938,8 +8938,13 @@ impl LiveEngine {
                 || (preempted == status::OK && self.gm107_gr_fault_blocked()))
         {
             let resident = self.rd32(0x2640) & 0x1fff == 0x1000 | (group & 0xfff);
-            if resident && self.rc_reset_gm107_gr(false, Some(&|_| resident)) {
-                preempted = self.preempt_group_checked(gpu, group);
+            if resident {
+                preempted = if self.rc_reset_gm107_gr(false, Some(&|_| resident)) {
+                    self.preempt_group_checked(gpu, group)
+                } else {
+                    // The group is still on the engine: not stopped, so the WFI pointer stays.
+                    status::TIMEOUT
+                };
             }
         }
         if disabled == status::OK && preempted == status::OK {
@@ -40036,6 +40041,12 @@ mod tests {
             assert_eq!(eng.evict_ctx_checked(0x100, group, 0x10, instance), status::OK);
             assert_eq!(calls(), resets, "{group}");
         }
+        // A failed reset leaves the group on the engine: the stop is not done, whatever the preempt said.
+        arm(-5);
+        pending_for(0);
+        set_reg(0x262c, 1);
+        assert_eq!(eng.evict_ctx_checked(0x100, 6, 0x10, instance), status::TIMEOUT);
+        assert_eq!(calls(), 1);
         set_reg(0x262c, 0);
 
         // A failed reset is no recovery.
