@@ -3512,12 +3512,15 @@ fn poll_legacy_ina3221(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn board_power(
+    lease: &GpuLease,
     cfg: &nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221,
     reading: &nv_rs_core::gpu::pmgr_i2c::Ina3221Reading,
     topology: Option<&crate::rmapi_node::PowerTopologyRef>,
 ) -> Option<nv_rs_core::rmapi::nvml_ctrl::BoardPower> {
     use nv_rs_core::rmapi::nvml_ctrl::BoardPower;
-    let make = |table: Option<&_>| BoardPower::from_reading(cfg, reading, table);
+    // SAFETY: the lease keeps its PCI token live for the call.
+    let pstate = unsafe { crate::rmapi_node::live_pstate(lease.pci_token()) };
+    let make = |table: Option<&_>| BoardPower::from_reading(cfg, reading, pstate, table);
     let power = topology.map_or_else(|| make(None), |t| t.with_table(make));
     nv_rs_core::gpu::thermal_power::is_valid_power_mw(power.mw).then_some(power)
 }
@@ -3540,7 +3543,7 @@ fn poll_cpu_board_power(
     let cfg = (*sensor)?;
     let (power, result) = match poll_legacy_ina3221(lease, cfg, chip.is_pascal(), first) {
         LegacyIna3221Poll::Identified(reading) => {
-            (board_power(&cfg, &reading, topology), first.then_some(0))
+            (board_power(lease, &cfg, &reading, topology), first.then_some(0))
         }
         LegacyIna3221Poll::Unavailable {
             code,
@@ -3698,7 +3701,7 @@ fn poll_and_publish_board_power(
             let hdr = (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
             let power = session
                 .poll_ina3221(lease, cfg)
-                .and_then(|reading| board_power(&cfg, &reading, topology));
+                .and_then(|reading| board_power(lease, &cfg, &reading, topology));
             let result = hdr | if power.is_some() { 0 } else { 0x0500 };
             // SAFETY: the lease keeps its PCI token live for the call.
             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, result) };
@@ -3713,7 +3716,7 @@ fn poll_and_publish_board_power(
             || unsafe { ApiGuard::try_acquire() },
             || session.poll_ina3221(lease, cfg),
         )?
-        .and_then(|reading| board_power(&cfg, &reading, topology)),
+        .and_then(|reading| board_power(lease, &cfg, &reading, topology)),
         (Some(_), None) => poll_cpu_board_power(lease, chip, sensor, topology, first),
     };
     // SAFETY: the lease keeps its PCI handle live for the call.
@@ -4522,9 +4525,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 );
                 return Err(failure.error);
             }
-            let sensor = crate::rmapi_node::legacy_ina3221_config(pci);
-            let mut legacy_ina3221 = sensor.map(|(cfg, _)| cfg);
-            let power_topology = sensor.and_then(|(_, topology)| topology);
+            let (mut legacy_ina3221, power_topology) = crate::rmapi_node::legacy_power_tables(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
                 (Some(_), Some(fw)) => {
@@ -4606,8 +4607,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 #[cfg(not(nv_rs_edu_guest))]
                 // Integrated energy resets to 0 on a new runtime worker (stock divergence SD-3278).
                 crate::rmapi_node::reset_live_energy_mj(energy_gpu_id);
+                // The counter measures the GPU core. This is the power of the board only if the VBIOS has a
+                // channel for it; without one (laptops) stock shows no power.
                 #[cfg(not(nv_rs_edu_guest))]
-                let mut ba_power = if legacy_ina3221.is_none() && profile.id == ChipId::Gm107 {
+                let mut ba_power = if legacy_ina3221.is_none()
+                    && profile.id == ChipId::Gm107
+                    && power_topology.is_some_and(|t| {
+                        t.with_table(|t| t.is_some_and(|t| t.power_channel().is_some()))
+                    }) {
                     start_ba_power(lease)
                 } else {
                     None
@@ -4712,7 +4719,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         match nv_rs_runtime_park_wait(pci) {
                             0 => break,
                             1 => {
-                                nv_rs_runtime_gr_reset_complete(pci, -95);
+                                // GM107: reset PGRAPH and start its Falcons again from the netlist of
+                                // the start. The golden image in VRAM stays valid. Stock divergence SD-5450.
+                                let rc = match gm107_netlist.as_ref().filter(|_| gm107_netlist_booted) {
+                                    Some(netlist) => lease.lock_register_io().and_then(|mut guard| {
+                                        boot_gm107_netlist_fecs(pci, &mut guard, netlist)?.map(|_| ()).ok_or(-5)
+                                    }),
+                                    None => Err(-95),
+                                };
+                                nv_rs_runtime_gr_reset_complete(pci, rc.err().unwrap_or(0));
                                 crate::rmapi_engine::notify_gr_reset_complete(pci);
                             }
                             2 => {
