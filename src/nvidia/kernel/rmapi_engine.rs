@@ -8912,10 +8912,11 @@ impl LiveEngine {
         let mut preempted = self.preempt_group_checked(gpu, group);
         let mut partial_wfi_clear = false;
         // nvidia-uvm drops the mappings of the channel after this call, so a grid that did not end
-        // has to leave the engine here. `0x2640`: the group on the graphics engine.
+        // has to leave the engine here. `0x2640`: the group on the graphics engine. A group that is
+        // not on the engine is left alone, so runlist 0 is not paused for nothing. Stock divergence SD-5450.
         if preempted == status::TIMEOUT && self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107) {
             let resident = self.rd32(0x2640) & 0x1fff == 0x1000 | (group & 0xfff);
-            if self.rc_reset_gm107_gr(false, Some(&|_| resident)) {
+            if resident && self.rc_reset_gm107_gr(false, Some(&|_| resident)) {
                 preempted = self.preempt_group_checked(gpu, group);
             }
         }
@@ -10275,6 +10276,7 @@ impl LiveEngine {
                 is_faulting_context,
             );
         }
+        // Stock divergence SD-5450: GM107 resets the graphics engine instead of the runlist.
         if self.arch_mode == EngineArchMode::Maxwell(ChipId::Gm107) {
             return runlist == 0
                 && self.rc_reset_gm107_gr(allow_shared_gr_reset, is_faulting_context);
@@ -10362,7 +10364,8 @@ impl LiveEngine {
     }
 
     /// GM107: takes a group whose preempt ran out off the graphics engine, while its memory is
-    /// still mapped. `true` once the preempt is done. The order is that of nouveau's
+    /// still mapped. `true` once the preempt is done. Stock divergence SD-5450 (see
+    /// `docs/STOCK_DIVERGENCES.md`). The order is that of nouveau's
     /// `nvkm_runl_rc`: hold the runlist, fault the engine, reset it, clear the fault block of the
     /// runlist (`0x262c`), release the runlist. The block outlives an engine reset and the module.
     #[inline(never)]
