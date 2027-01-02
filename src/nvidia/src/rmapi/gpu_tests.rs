@@ -23495,6 +23495,86 @@ fn gp100_thermal_event_temp_uses_captured_registers_and_falls_back() {
 /// "Memory Current Temp" N/A on a Tesla P100 [O]. The thermal policy controls (0x2080852a,
 /// 0x2080852c) are not supported and the channel info (0x2080853a) lists GPU_AVG and GPU_MAX
 /// only. GV100 keeps its tables and its memory channel.
+/// Stock 580.196.11 on a Tesla M10 (GM107, `10de:13bd`) answers `0x2080853a` with these words.
+#[test]
+fn gm107_thermal_channels_cover_the_range_of_stocks_maxwell_sensor() {
+    use crate::rmapi::nvml_ctrl::{
+        VbiosTableRef, VbiosThermalChannel, VbiosThermalChannelEntry, VbiosThermalDevice,
+        VbiosThermalDeviceEntry,
+    };
+    static DEVICE: VbiosThermalDevice = {
+        let mut dev = VbiosThermalDevice::EMPTY;
+        dev.device_mask = 1;
+        dev.entries[0] = VbiosThermalDeviceEntry {
+            dev_type: 1,
+            param0: 1,
+        };
+        dev
+    };
+    const fn entry(rel_loc: u8, flags: u8, offset_hw: i32) -> VbiosThermalChannelEntry {
+        VbiosThermalChannelEntry {
+            ch_type: 1,
+            rel_loc,
+            tgt_gpu: 0,
+            flags,
+            therm_dev_idx: 0,
+            therm_dev_prov_idx: 0,
+            scaling_supported: 1,
+            scaling: 0x100,
+            min_temp_fxp: (-40 << 8) + offset_hw,
+            max_temp_fxp: (135 << 8) + offset_hw,
+            offset_hw_fxp: offset_hw,
+            offset_sw_fxp: 0,
+        }
+    }
+    static CHANNEL: VbiosThermalChannel = {
+        let mut ch = VbiosThermalChannel::EMPTY;
+        ch.channel_mask = 0x3;
+        ch.pri_ch_idx = [0x00, 0x01, 0xff, 0xff, 0xff];
+        ch.entries[0] = entry(0, 0xc1, 0);
+        ch.entries[1] = entry(1, 0x01, 9 << 8);
+        ch
+    };
+    let info = |boot0, pci_id| {
+        let mut chip = Gp100Subdevice::with_chip(boot0, pci_id);
+        let f = chip.node.gpus.facts_mut(chip.gpu_id).unwrap();
+        f.vbios_thermal_device = Some(&DEVICE);
+        f.vbios_thermal_channel = Some(VbiosTableRef::Static(&CHANNEL));
+        let mut params = std::vec![0u8; 1456];
+        assert_eq!(chip.control(0x2080_853a, &mut params), status::OK.0);
+        params
+    };
+    let m10 = info(0x1170_00a2, 0x13bd_10de);
+    let stock = [
+        (0x000, 0x1),
+        (0x004, 0x3),
+        (0x024, 0xffff_0100),
+        (0x028, 0xff),
+        (0x030, 0x1),
+        (0x034, 0x1),
+        (0x038, 0xffff_0000),
+        (0x03c, 0xfff8),
+        (0x040, 0x1),
+        (0x044, 0x100),
+        (0x050, 0x00c1_0000),
+        (0x05c, 0x101),
+        (0x060, 0x1),
+        (0x064, 0xffff_0900),
+        (0x068, 0x1_08f8),
+        (0x06c, 0x1),
+        (0x070, 0x100),
+        (0x074, 0x900),
+        (0x07c, 0x1_0000),
+    ];
+    for at in (0..1456).step_by(4) {
+        let want = stock.iter().find(|row| row.0 == at).map_or(0, |row| row.1);
+        assert_eq!(word(&m10, at), want, "offset {at:#x}");
+    }
+    // Pascal keeps its own range.
+    let p4 = info(0x1340_00a1, 0x1bb3_10de);
+    assert_eq!([word(&p4, 0x038), word(&p4, 0x03c)], [0xffff_d800, 0x8700]);
+}
+
 #[test]
 fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     let mut p100 = Gp100Subdevice::new();
