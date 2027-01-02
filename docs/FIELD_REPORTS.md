@@ -111,6 +111,10 @@ difference. For that comparison, repeat both runs with the same model hash and w
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## Quadro K4200 (GK104GL, `10de:11b4`, 4 GiB), bare-metal Ubuntu 26.04.1 LTS kernel `7.0.0-48-generic` (`feat/kepler-gk104`, R470 / CUDA 11.4) — [full report](FIELD-REPORT-quadro-k4200-gk104.md)
+
+Single-card (`N=1`) bare-metal validation notes on development branch `feat/kepler-gk104` (`418b3167`, not yet active on `master`): unmodified R470 `nvidia-smi`, CUDA 11.4 `deviceQuery`/`bandwidthTest`, UVM, and standalone `nvidia_rs_kepler_drm.ko` DP/DVI KMS with hotplug and vblank page flips (all results labeled `[R]`, no VFIO run).
+
 ## GeForce RTX 4070 Ti SUPER (AD102, `10de:2689`, 16 GiB), Fedora 43 — [full report](FIELD-REPORT-rtx-4070-ti-super-ad102-fedora.md)
 
 Trial install next to RPM Fusion's 580.178.04 on kernel 7.2.11, with the two Fedora-specific steps it needed.
@@ -267,6 +271,19 @@ Stock driver only, for comparison with nvdriver. At idle with GPC 1290 MHz, stoc
 four clocks together. Stock also preempts a compute kernel in the middle: 59 of 59 small kernels of a second process ran
 while all 640 blocks of a 3 s kernel were paused, with a median latency of 0.62 ms. The rail is the commanded value, not a
 sensor reading. One card, one session.
+
+## GeForce GTX 1080 Ti (GP102, `10de:1b06`), bare-metal openSUSE Tumbleweed, kernel 7.3.6-2-default ([full report](FIELD-REPORT-gtx-1080-ti-gp102-qwen4.md))
+
+One headless 11 GiB card ran Qwen4-35B-A3B with partial CPU offload on the
+`gp102-1080ti` development branch (`c2054d72`) and stock `580.178.04`.
+The report separates prompt processing from generation at two context settings
+and records the different memory clocks. It covers neither display nor current `master`.
+
+## Two GeForce GTX 1080 Ti cards (GP102, `10de:1b06`), bare-metal P8 memory clock ([full report](FIELD-REPORT-gtx-1080-ti-gp102-p8.md))
+
+On both cards, hwmon and `nvidia-smi` reported 1251 MHz on the base of #1820
+and 405 MHz on its head. Both builds reported P8. CUDA failed on both builds,
+so the test covers idle readback only.
 
 ## GeForce GTX 1050 Mobile (GP107M, `10de:1c8d`) — [#1960](https://github.com/nvdriver/nvdriver/issues/1960)
 
