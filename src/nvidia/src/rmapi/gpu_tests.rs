@@ -42391,6 +42391,34 @@ fn pre_gsp_graphics_caps_follow_the_quadro_brand() {
     }
 }
 
+/// A Kepler GPU (GK107) has no derived table and takes the fallback arm, so it keeps the GV100 table with byte 1
+/// `0x2e` whatever the brand. Stock Kepler caps are not ported, so this pins our own fallback [A].
+#[test]
+fn kepler_graphics_caps_keep_the_fallback_table() {
+    use super::channel::NoEngine;
+    use crate::rmapi::node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+    let (mut node, call, owner, _, subdevice) = pre_gsp_caps_node(0x0e70_00a1, 0x0ffd_10de);
+    // Brand words of a board without the Quadro bit (as the Tesla P40 row above).
+    let mut regs = [0xbadf_5040u32; ATTACH_REGISTERS.len()];
+    regs[ATTACH_VGX_FUSE..ATTACH_VGX_FUSE + 4].copy_from_slice(&[1, 0, 1 << 16, 0]);
+    node.gpu_attach_registers(0, &regs).unwrap();
+    let mut inline = [0u8; 48];
+    let rc = capability_control(
+        &mut node,
+        &mut NoEngine,
+        &call,
+        [owner, subdevice],
+        CMD_GR_CAPS_V2,
+        &mut inline,
+        &mut [],
+    );
+    assert_eq!(rc, status::OK.0);
+    assert_eq!(
+        &inline[..23],
+        &hex("b02e000000000001000000100108001010008000048000")[..]
+    );
+}
+
 /// Pre-GSP `0x2080_1802` / `0x2080_1823` delegate PCIe link capability and control/status indices
 /// to `cpu_rm_info::bus_info` whenever `GpuFacts::pcie_link_caps` is populated, so cards in
 /// Gen 1/2 or x8 slots report their real physical link instead of hardcoded Gen 3 x16.

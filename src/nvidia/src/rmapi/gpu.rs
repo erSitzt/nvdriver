@@ -21920,12 +21920,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gr_caps_v2_pre_gsp(&caps, params)
                 }
             }
-            // Any other GPU keeps the GV100 table it answered before.
+            // Any other GPU keeps the GV100 table it answered before: byte 1 stays `0x2e` for any brand.
             CMD_GR_CAPS_V2 => match &gpu.gr_fs {
-                Some(_) => gr_caps_v2(
-                    &pre_gsp_gr_caps(None, false, gpu.has_quadro_graphics()),
-                    params,
-                ),
+                Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None, false, true), params),
                 None => status::NOT_SUPPORTED,
             },
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
