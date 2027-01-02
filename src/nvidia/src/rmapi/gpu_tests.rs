@@ -42322,6 +42322,75 @@ fn maxwell_pascal_graphics_caps_follow_the_chip_properties() {
     }
 }
 
+/// Byte 1 of the GR caps follows `OBJGPU+0x541b` (`brand_caps::QUADRO`) in `_nv033663rm` [D]. The M10 row is the
+/// table stock 580.196.11 gives on that board [O]; the other rows are derived.
+#[test]
+fn pre_gsp_graphics_caps_follow_the_quadro_brand() {
+    use super::{channel::NoEngine, ctrl_ext5};
+    use crate::rmapi::node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE};
+    // (name, boot0, device, subsystem, [VGX fuse, NVS fuse, Quadro register, Titan fuse], table)
+    for (name, boot0, pci_id, subsystem, brand_words, expected) in [
+        (
+            "Tesla M10",
+            0x1170_00a2,
+            0x13bd_10de,
+            0x1160_10de,
+            [1, 0, 1 << 16, 0],
+            "b02e0000000000010000001000080010100080001c8000",
+        ),
+        (
+            "Quadro P4000",
+            0x1340_00a1,
+            0x1bb1_10de,
+            0x11a3_10de,
+            [0, 0, 1 << 16, 0],
+            "b02e000000000001000000100108001010000000048300",
+        ),
+        (
+            "Tesla P40",
+            0x1320_00a1,
+            0x1b38_10de,
+            0x11d9_10de,
+            [1, 0, 1 << 16, 0],
+            "b062000000000001000000100108001010008000048300",
+        ),
+        (
+            "Tesla V100",
+            0x1400_00a1,
+            0x1db5_10de,
+            0x1249_10de,
+            [1, 0, 1 << 16, 0],
+            "b02e000000000001000000100108001010008000048000",
+        ),
+    ] {
+        let (mut node, call, owner, device, subdevice) = pre_gsp_caps_node(boot0, pci_id);
+        let gpu = node.gpus.gpu_id_of_minor(0).unwrap();
+        let facts = node.gpus.facts_mut(gpu).unwrap();
+        facts.pci_subsystem_id = subsystem;
+        facts.gv100_gr_static_info_loaded = true;
+        let mut regs = [0xbadf_5040u32; ATTACH_REGISTERS.len()];
+        regs[ATTACH_VGX_FUSE..ATTACH_VGX_FUSE + 4].copy_from_slice(&brand_words);
+        node.gpu_attach_registers(0, &regs).unwrap();
+        for (object, cmd) in [
+            (device, ctrl_ext5::CMD_DEV_GR_CAPS_V2),
+            (subdevice, CMD_GR_CAPS_V2),
+        ] {
+            let mut inline = [0u8; 48];
+            let rc = capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                [owner, object],
+                cmd,
+                &mut inline,
+                &mut [],
+            );
+            assert_eq!(rc, status::OK.0, "{name} {cmd:#x}");
+            assert_eq!(&inline[..23], &hex(expected)[..], "{name} {cmd:#x}");
+        }
+    }
+}
+
 /// Pre-GSP `0x2080_1802` / `0x2080_1823` delegate PCIe link capability and control/status indices
 /// to `cpu_rm_info::bus_info` whenever `GpuFacts::pcie_link_caps` is populated, so cards in
 /// Gen 1/2 or x8 slots report their real physical link instead of hardcoded Gen 3 x16.
